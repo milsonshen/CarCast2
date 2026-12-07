@@ -69,10 +69,11 @@ jobs:
           ldid -S "$APP/CarCast2"
           ldid -S "$APP/PlugIns/CarCast2Broadcast.appex/CarCast2Broadcast"
 
-          rm -rf payload dist
-          mkdir -p payload dist
-          cp -R "$APP" payload/
-          cd payload
+          rm -rf staging dist
+          mkdir -p staging/Payload dist
+          cp -R "$APP" staging/Payload/
+          ls -la staging/Payload
+          cd staging
           zip -qry "$GITHUB_WORKSPACE/dist/CarCast2.ipa" Payload
           cd "$GITHUB_WORKSPACE"
           ls -la "$GITHUB_WORKSPACE/dist"

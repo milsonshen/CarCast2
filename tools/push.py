@@ -19,11 +19,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOKEN = open(os.path.join(os.path.dirname(ROOT), ".ghtok")).read().strip()
 
 SKIP_DIRS = {".git", "__pycache__", "build", "DerivedData",
-             "CarCast2.xcodeproj", "Payload", "payload", "dist", ".github"}
+             "CarCast2.xcodeproj", "Payload", "payload", "dist"}
 SKIP_EXT = {".pyc", ".ipa", ".zip", ".apk", ".png", ".jpg"}
 SKIP_FILES = {".DS_Store"}
-# keep the CI definition: it lives under .github, so re-add explicitly
-EXTRA_DIRS = {".github"}
 
 
 def api(path, method="GET", payload=None, raw=False):
@@ -47,11 +45,6 @@ def api(path, method="GET", payload=None, raw=False):
 def collect():
     out = {}
     for dirpath, dirnames, filenames in os.walk(ROOT):
-        rel_dir = os.path.relpath(dirpath, ROOT).replace("\\", "/")
-        top = rel_dir.split("/")[0]
-        if top in SKIP_DIRS and top not in EXTRA_DIRS:
-            dirnames[:] = []
-            continue
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
         for name in filenames:
             if name in SKIP_FILES:

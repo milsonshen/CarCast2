@@ -1,0 +1,85 @@
+name: Build CarCast2 IPA
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tooling
+        run: |
+          brew install xcodegen ldid
+          xcodegen --version
+          ldid -h 2>&1 | head -1 || true
+
+      - name: Generate project
+        run: |
+          cd ios/CarCast2
+          xcodegen generate
+          ls -la
+
+      - name: Build unsigned
+        run: |
+          set -o pipefail
+          cd ios/CarCast2
+          xcodebuild \
+            -project CarCast2.xcodeproj \
+            -scheme CarCast2 \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS=arm64 \
+            build 2>&1 | tee /tmp/build.log | tail -40
+
+      - name: Verify app bundle
+        run: |
+          APP="ios/CarCast2/build/Build/Products/Release-iphoneos/CarCast2.app"
+          test -d "$APP" || { echo "::error::CarCast2.app missing"; exit 1; }
+          test -d "$APP/PlugIns/CarCast2Broadcast.appex" \
+            || { echo "::error::broadcast appex missing"; exit 1; }
+          echo "--- app ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          echo "--- appex ---"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" \
+            "$APP/PlugIns/CarCast2Broadcast.appex/Info.plist"
+          echo "--- link ---"
+          file "$APP/CarCast2"
+          nm -gU "$APP/CarCast2" 2>/dev/null | grep -c . || true
+
+      - name: Pseudo-sign and package
+        run: |
+          set -e
+          APP="ios/CarCast2/build/Build/Products/Release-iphoneos/CarCast2.app"
+          find "$APP" -type f -perm -111 -exec ldid -S {} \; 2>/dev/null || true
+          ldid -S "$APP/CarCast2"
+          ldid -S "$APP/PlugIns/CarCast2Broadcast.appex/CarCast2Broadcast"
+
+          rm -rf payload dist
+          mkdir -p payload dist
+          cp -R "$APP" payload/
+          cd payload
+          zip -qry "$GITHUB_WORKSPACE/dist/CarCast2.ipa" Payload
+          cd "$GITHUB_WORKSPACE"
+          ls -la "$GITHUB_WORKSPACE/dist"
+          shasum -a 256 "$GITHUB_WORKSPACE/dist/CarCast2.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CarCast2-ipa
+          path: dist/CarCast2.ipa
+          if-no-files-found: error

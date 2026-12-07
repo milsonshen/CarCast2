@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+﻿<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.0</string>
+	<string>2.1</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -47,7 +47,7 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CarCast 2 需要在本地网络中发现车机的 DLNA 接收端，并把 iPhone 屏幕画面推送给它。</string>
+	<string>CarCast 2 闇€瑕佸湪鏈湴缃戠粶涓彂鐜拌溅鏈虹殑 DLNA 鎺ユ敹绔紝骞舵妸 iPhone 灞忓箷鐢婚潰鎺ㄩ€佺粰瀹冦€?/string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ssdp._udp</string>
@@ -61,6 +61,6 @@
 		<true/>
 	</dict>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>CarCast 2 使用屏幕广播把 iPhone 画面实时投到车机。</string>
+	<string>CarCast 2 浣跨敤灞忓箷骞挎挱鎶?iPhone 鐢婚潰瀹炴椂鎶曞埌杞︽満銆?/string>
 </dict>
 </plist>

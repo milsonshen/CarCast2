@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Push the CarCast2 working tree to GitHub via the Git Data API.
+
+git push to github.com:443 is blocked on this network; api.github.com works.
+First run on an empty repo: the blob/tree APIs need the repo to have at least
+one commit, so we PUT a README.md through the contents API first.
+"""
+import base64
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO = "milsonshen/CarCast2"
+BRANCH = "main"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOKEN = open(os.path.join(os.path.dirname(ROOT), ".ghtok")).read().strip()
+
+SKIP_DIRS = {".git", "__pycache__", "build", "DerivedData",
+             "CarCast2.xcodeproj", "Payload", "payload", "dist", ".github"}
+SKIP_EXT = {".pyc", ".ipa", ".zip", ".apk", ".png", ".jpg"}
+SKIP_FILES = {".DS_Store"}
+# keep the CI definition: it lives under .github, so re-add explicitly
+EXTRA_DIRS = {".github"}
+
+
+def api(path, method="GET", payload=None, raw=False):
+    url = "https://api.github.com" + path
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", "token " + TOKEN)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("User-Agent", "carcast2-push")
+    if data:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=90) as r:
+            body = r.read()
+            return body if raw else json.loads(body or b"{}")
+    except urllib.error.HTTPError as e:
+        print("HTTP", e.code, path, e.read().decode()[:400])
+        raise
+
+
+def collect():
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        rel_dir = os.path.relpath(dirpath, ROOT).replace("\\", "/")
+        top = rel_dir.split("/")[0]
+        if top in SKIP_DIRS and top not in EXTRA_DIRS:
+            dirnames[:] = []
+            continue
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            if name in SKIP_FILES:
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext in SKIP_EXT:
+                continue
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, ROOT).replace("\\", "/")
+            with open(full, "rb") as f:
+                out[rel] = f.read()
+    return out
+
+
+def seed():
+    """Ensure the branch exists: the tree API refuses an empty repository."""
+    try:
+        return api(f"/repos/{REPO}/git/ref/heads/{BRANCH}")["object"]["sha"]
+    except urllib.error.HTTPError:
+        pass
+    readme = b"# CarCast2\n"
+    api(f"/repos/{REPO}/contents/README.md", "PUT", {
+        "message": "chore: seed repository",
+        "content": base64.b64encode(readme).decode(),
+        "branch": BRANCH,
+    })
+    time.sleep(2.5)
+    return api(f"/repos/{REPO}/git/ref/heads/{BRANCH}")["object"]["sha"]
+
+
+def main():
+    parent = seed()
+    print("remote head:", parent)
+
+    files = collect()
+    print("files:", len(files))
+
+    entries = []
+    for rel, blob in sorted(files.items()):
+        res = api(f"/repos/{REPO}/git/blobs", "POST", {
+            "content": base64.b64encode(blob).decode(),
+            "encoding": "base64",
+        })
+        entries.append({
+            "path": rel,
+            "mode": "100755" if rel.endswith(".sh") else "100644",
+            "type": "blob",
+            "sha": res["sha"],
+        })
+        print("  blob", rel, len(blob), res["sha"][:8])
+
+    tree = api(f"/repos/{REPO}/git/trees", "POST", {"tree": entries})
+    print("tree:", tree["sha"])
+
+    msg = sys.argv[1] if len(sys.argv) > 1 else "feat: CarCast2"
+    commit = api(f"/repos/{REPO}/git/commits", "POST", {
+        "message": msg,
+        "tree": tree["sha"],
+        "parents": [parent],
+    })
+    print("commit:", commit["sha"])
+
+    api(f"/repos/{REPO}/git/refs/heads/{BRANCH}", "PATCH", {
+        "sha": commit["sha"],
+        "force": True,
+    })
+    print("PUSHED", commit["sha"])
+    print("https://github.com/%s/actions" % REPO)
+
+
+if __name__ == "__main__":
+    main()

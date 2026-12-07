@@ -1,0 +1,317 @@
+import Foundation
+import UIKit
+import CoreMedia
+import Combine
+import ReplayKit
+#if canImport(Darwin)
+import Darwin
+#endif
+
+/// 引擎：接收广播扩展送来的 H.264 → MPEG-TS → 本地 HTTP → DLNA 推给车机。
+/// 屏幕内容是 iPhone 真实画面（ReplayKit 全屏捕获），不是自绘 UI。
+final class StreamEngine: ObservableObject {
+    @Published var status = "未启动"
+    @Published var detail = ""
+    @Published var devices: [String] = []
+    @Published var connectedRenderer = ""
+    @Published var running = false
+    @Published var broadcasting = false
+    @Published var manualIP = ""
+    @Published var fps: Double = 0
+    @Published var mode = "TS"
+    @Published var frames: Int64 = 0
+
+    private let muxer = TSMuxer(fps: 30)
+    private let segmenter = HLSSegmenter(fps: 30)
+    private let streamServer = LiveStreamServer(port: 8080)
+    private let frameServer = FrameLinkServer()
+    private let dlna = DLNAController()
+    private let discovery = UDPDiscovery()
+
+    private var transportWatch: Timer?
+    private var ticker: Timer?
+    private var lastFrameAt = CFAbsoluteTimeGetCurrent()
+    private var framesThisSecond = 0
+    private var frameTotal: Int64 = 0
+    private var hlsURL = ""
+    private var liveURL = ""
+
+    /// 30fps 是上限：扩展已经节流过，这里只补一次关键帧节拍
+    private var keyframeTick = 0
+
+    init() {
+        streamServer.segmenter = segmenter
+    }
+
+    private func ui(_ block: @escaping () -> Void) {
+        if Thread.isMainThread { block() } else { DispatchQueue.main.async(execute: block) }
+    }
+
+    // MARK: - 生命周期
+
+    func start() {
+        guard !running else { return }
+        running = true
+        ui { self.status = "启动中…" }
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        let ip = UDPDiscovery.preferredIPv4()
+        liveURL = "http://\(ip):8080/live.ts"
+        hlsURL = "http://\(ip):8080/live.m3u8"
+        ui { self.detail = "推流地址 \(self.liveURL)" }
+
+        frameServer.onFrame = { [weak self] annexB, isKey in
+            guard let self = self else { return }
+            let ts = self.muxer.feed(annexB, keyframe: isKey)
+            self.segmenter.push(ts, keyframe: isKey)
+            self.streamServer.push(ts)
+
+            if isKey { self.keyframeTick = 0 }
+            self.frameTotal += 1
+            self.framesThisSecond += 1
+            let now = CFAbsoluteTimeGetCurrent()
+            if now - self.lastFrameAt >= 1.0 {
+                let v = Double(self.framesThisSecond) / (now - self.lastFrameAt)
+                let total = self.frameTotal
+                self.framesThisSecond = 0
+                self.lastFrameAt = now
+                self.ui {
+                    self.fps = (v * 10).rounded() / 10
+                    self.frames = total
+                }
+            }
+        }
+
+        frameServer.onClientCount = { [weak self] n in
+            guard let self = self else { return }
+            self.ui { self.broadcasting = n > 0 }
+            if n > 0 {
+                self.ui { self.status = "屏幕捕获已接入，等待车机…" }
+            }
+        }
+
+        do {
+            try frameServer.start()
+        } catch {
+            ui {
+                self.status = "接收端口启动失败"
+                self.detail = "\(error)（19999 被占用）"
+                self.running = false
+            }
+            return
+        }
+
+        do {
+            try streamServer.start()
+        } catch {
+            frameServer.stop()
+            ui {
+                self.status = "HTTP 服务启动失败"
+                self.detail = "\(error)（8080 被占用）"
+                self.running = false
+            }
+            return
+        }
+
+        ui { self.status = "服务已就绪，请开始屏幕广播" }
+        discoverAndCast()
+        startKeyframeTicker()
+    }
+
+    func stop() {
+        running = false
+        transportWatch?.invalidate(); transportWatch = nil
+        ticker?.invalidate(); ticker = nil
+        frameServer.stop()
+        streamServer.stop()
+        discovery.stop()
+        segmenter.reset()
+        Task { await dlna.stopCast() }
+        UIApplication.shared.isIdleTimerDisabled = false
+        ui {
+            self.status = "已停止"
+            self.detail = ""
+            self.connectedRenderer = ""
+            self.fps = 0
+            self.broadcasting = false
+            self.frames = 0
+        }
+    }
+
+    /// 每秒打一次节拍：若这秒完全没有关键帧，主动提示重连（广播流无法反向请求 IDR，
+    /// 只能靠车机侧重连 / 重推 URI 来重新对齐）
+    private func startKeyframeTicker() {
+        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.running else { return }
+            self.keyframeTick += 1
+            if self.keyframeTick == 6, self.broadcasting {
+                // 6 秒没关键帧，说明广播可能卡住了
+                self.ui { self.status = "画面停滞，尝试重新推流" }
+                Task { await self.recast() }
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        ticker = t
+    }
+
+    // MARK: - 广播控制
+
+    func openBroadcastPicker() {
+        DispatchQueue.main.async {
+            let picker = RPSystemBroadcastPickerView(
+                frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+            picker.preferredExtension = "dev.carmode.carcast2.broadcast"
+            picker.showsMicrophoneButton = false
+            for sub in picker.subviews {
+                if let btn = sub as? UIButton {
+                    btn.sendActions(for: .allTouchEvents)
+                    break
+                }
+            }
+        }
+    }
+
+    // MARK: - 发现与投送
+
+    func discover() {
+        discoverAndCast()
+    }
+
+    private func discoverAndCast() {
+        let extra = manualIP.trimmingCharacters(in: .whitespaces)
+        ui { self.status = "正在发现车机…" }
+        discovery.discover(timeout: 5,
+                           unicastTargets: extra.isEmpty ? [] : [extra]) { [weak self] locations in
+            guard let self = self, self.running else { return }
+            self.ui { self.devices = locations }
+            if locations.isEmpty {
+                self.ui {
+                    self.status = "未发现车机"
+                    self.detail = "确认车机已打开投屏、手机与车机连同一个 WiFi；也可手填车机 IP 重试"
+                }
+                return
+            }
+            self.ui { self.status = "发现 \(locations.count) 台，正在连接…" }
+            let ordered = self.sortByLikelihood(locations)
+            self.cast(to: ordered[0], remaining: Array(ordered.dropFirst()))
+        }
+    }
+
+    func connect(to location: String) {
+        cast(to: location, remaining: [])
+    }
+
+    private func sortByLikelihood(_ locations: [String]) -> [String] {
+        locations.sorted { a, b in
+            score(URL(string: a)?.host ?? "") > score(URL(string: b)?.host ?? "")
+        }
+    }
+
+    private func score(_ host: String) -> Int {
+        let parts = host.split(separator: ".")
+        guard parts.count == 4 else { return 0 }
+        var s = 0
+        if parts[3] == "1" { s += 10 }
+        if host.hasPrefix("192.168.") { s += 5 }
+        else if host.hasPrefix("10.") { s += 3 }
+        else if host.hasPrefix("172.") { s += 1 }
+        return s
+    }
+
+    private func cast(to location: String, remaining: [String]) {
+        dlna.fetchRenderer(from: location) { [weak self] renderer in
+            guard let self = self, self.running else { return }
+            guard let r = renderer else {
+                self.failOver(remaining, reason: "设备描述里没有 AVTransport 服务")
+                return
+            }
+            self.dlna.renderer = r
+            self.ui {
+                self.connectedRenderer = r.friendlyName
+                self.status = "正在连接 \(r.friendlyName)…"
+            }
+            Task { await self.startStreaming(renderer: r, remaining: remaining) }
+        }
+    }
+
+    private func startStreaming(renderer: DLNAController.Renderer,
+                                remaining: [String]) async {
+        await dlna.probeSink()
+
+        do {
+            try await dlna.startCast(url: liveURL, mime: "video/mp2t", title: "iPhone")
+            ui {
+                self.mode = "TS"
+                self.status = "已投屏：\(renderer.friendlyName)"
+                self.detail = self.liveURL
+            }
+            startTransportWatch()
+            return
+        } catch {
+            ui { self.detail = "连续 TS 失败，改试 HLS…" }
+        }
+
+        do {
+            try await dlna.startCast(url: hlsURL,
+                                     mime: "application/vnd.apple.mpegurl",
+                                     title: "iPhone")
+            ui {
+                self.mode = "HLS"
+                self.status = "已投屏：\(renderer.friendlyName)"
+                self.detail = self.hlsURL
+            }
+            startTransportWatch()
+        } catch {
+            failOver(remaining, reason: "TS 与 HLS 都失败：\(error)")
+        }
+    }
+
+    private func failOver(_ remaining: [String], reason: String) {
+        if let next = remaining.first {
+            ui {
+                self.status = "换设备重试…"
+                self.detail = reason
+            }
+            cast(to: next, remaining: Array(remaining.dropFirst()))
+        } else {
+            ui {
+                self.status = "投屏失败"
+                self.detail = reason
+            }
+        }
+    }
+
+    private func recast() async {
+        guard let r = dlna.renderer else { return }
+        let url = mode == "HLS" ? hlsURL : liveURL
+        let mime = mode == "HLS" ? "application/vnd.apple.mpegurl" : "video/mp2t"
+        try? await dlna.startCast(url: url, mime: mime, title: "iPhone")
+        keyframeTick = 0
+        _ = r
+    }
+
+    private func startTransportWatch() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.transportWatch?.invalidate()
+            let t = Timer(timeInterval: 8, repeats: true) { [weak self] timer in
+                guard let self = self, self.running else { timer.invalidate(); return }
+                Task {
+                    guard let state = await self.dlna.transportState() else { return }
+                    if state == "STOPPED" || state == "NO_MEDIA_PRESENT" {
+                        await self.recast()
+                    }
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            self.transportWatch = t
+        }
+    }
+
+    deinit {
+        ticker?.invalidate()
+        transportWatch?.invalidate()
+        frameServer.stop()
+        streamServer.stop()
+    }
+}

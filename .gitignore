@@ -1,0 +1,22 @@
+# Xcode / build
+build/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+Payload/
+payload/
+dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local artifacts
+*.ipa
+*.zip
+*.apk
+
+# OS
+.DS_Store
+Thumbs.db

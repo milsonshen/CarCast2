@@ -181,7 +181,15 @@ final class UDPDiscovery {
                            nil, 0, NI_NUMERICHOST) == 0 {
                 let ip = String(cString: host)
                 if ip != "0.0.0.0" && !result.contains(ip) {
-                    if name == "en0" { result.insert(ip, at: 0) } else { result.append(ip) }
+                    // 个人热点场景下 iPhone 自己就是网关（bridge100 / 172.20.10.1），
+                    // 这个地址必须排在前面，否则推流 URL 会指到别的网卡上
+                    if name == "bridge100" || ip.hasPrefix("172.20.10.1") {
+                        result.insert(ip, at: 0)
+                    } else if name == "en0" {
+                        result.insert(ip, at: 0)
+                    } else {
+                        result.append(ip)
+                    }
                 }
             }
         }

@@ -183,22 +183,116 @@ final class StreamEngine: ObservableObject {
         discovery.discover(timeout: 5,
                            unicastTargets: extra.isEmpty ? [] : [extra]) { [weak self] locations in
             guard let self = self, self.running else { return }
-            self.ui { self.devices = locations }
-            if locations.isEmpty {
-                self.ui {
-                    self.status = "未发现车机"
-                    self.detail = "确认车机已打开投屏、手机与车机连同一个 WiFi；也可手填车机 IP 重试"
-                }
+            if !locations.isEmpty {
+                self.ui { self.devices = locations }
+                self.ui { self.status = "发现 \(locations.count) 台，正在连接…" }
+                let ordered = self.sortByLikelihood(locations)
+                self.cast(to: ordered[0], remaining: Array(ordered.dropFirst()))
                 return
             }
-            self.ui { self.status = "发现 \(locations.count) 台，正在连接…" }
-            let ordered = self.sortByLikelihood(locations)
-            self.cast(to: ordered[0], remaining: Array(ordered.dropFirst()))
+            // SSDP 没回应（iOS 个人热点不转发组播）：改走网段扫描 / 手填 IP 直连
+            self.ui {
+                self.status = "组播未响应，改用网段扫描…"
+                self.detail = "iOS 个人热点不转发 SSDP，这一步改按 IP 直探车机"
+            }
+            Task { await self.sweepAndCast(manual: extra) }
         }
+    }
+
+    /// 手填 IP 优先；否则扫本网段里最可能的车机地址，逐个拉设备描述
+    private func sweepAndCast(manual: String) async {
+        var hosts: [String] = []
+        if !manual.isEmpty { hosts.append(manual) }
+
+        if hosts.isEmpty {
+            let myIP = UDPDiscovery.preferredIPv4()
+            let parts = myIP.split(separator: ".")
+            if parts.count == 4 {
+                let prefix = "\(parts[0]).\(parts[1]).\(parts[2])"
+                // 热点场景：iPhone 是 .1，客户端在 .2 起；
+                // 车机常见还会自己占一个段，两边都扫
+                for i in 2...30 { hosts.append("\(prefix).\(i)") }
+                if prefix.hasPrefix("172.20.10") {
+                    // iOS 热点固定段，客户端范围 2..14
+                    hosts = (2...14).map { "172.20.10.\($0)" }
+                }
+            }
+        }
+
+        guard !hosts.isEmpty else {
+            ui {
+                self.status = "未发现车机"
+                self.detail = "没有可扫的网段；请在下方手填车机 IP 后点连接"
+            }
+            return
+        }
+
+        ui { self.status = "直探 \(hosts.count) 个地址…" }
+
+        var found: [DLNAController.Renderer] = []
+        await withTaskGroup(of: DLNAController.Renderer?.self) { group in
+            var iterator = hosts.makeIterator()
+            // 并发 6 个，避免把车机打懵也避免太慢
+            for _ in 0..<min(6, hosts.count) {
+                if let h = iterator.next() {
+                    group.addTask { [weak self] in
+                        await self?.dlna.probeHost(h)
+                    }
+                }
+            }
+            for await r in group {
+                if let r = r { found.append(r) }
+                if let h = iterator.next() {
+                    group.addTask { [weak self] in
+                        await self?.dlna.probeHost(h)
+                    }
+                }
+            }
+        }
+
+        guard let first = found.first else {
+            ui {
+                self.status = "没找到 DLNA 接收端"
+                self.detail = "扫了 \(hosts.count) 个地址都没拿到 AVTransport 描述；请手填车机 IP，或在车机上先打开投屏界面"
+            }
+            return
+        }
+
+        ui {
+            self.devices = found.map { $0.location }
+            self.status = "直探到 \(found.count) 台，正在连接…"
+        }
+        dlna.renderer = first
+        ui {
+            self.connectedRenderer = first.friendlyName
+            self.status = "正在连接 \(first.friendlyName)…"
+        }
+        await startStreaming(renderer: first, remaining: found.dropFirst().map { $0.location })
     }
 
     func connect(to location: String) {
         cast(to: location, remaining: [])
+    }
+
+    /// 诊断：对着手填 IP 或本机网关跑一遍探测，把每个 URL 的状态码摊开
+    func diagnose() async {
+        let target = manualIP.trimmingCharacters(in: .whitespaces)
+        let host = target.isEmpty ? UDPDiscovery.preferredIPv4() : target
+        ui {
+            self.status = "诊断 \(host)…"
+            self.detail = "正在探测 80 / 49152 / 49153 的常见描述路径"
+        }
+        let notes = await dlna.diagnose(host)
+        var lines: [String] = ["本机 IP: \(UDPDiscovery.preferredIPv4())", "探测目标: \(host)"]
+        for n in notes {
+            let tag = n.status == 200 ? "OK" : (n.status == -2 ? "ERR" : "\(n.status)")
+            lines.append("\(tag) \(n.url)  \(n.bytes)B  \(n.head.prefix(60))")
+        }
+        let text = lines.joined(separator: "\n")
+        ui {
+            self.status = "诊断完成"
+            self.detail = text
+        }
     }
 
     private func sortByLikelihood(_ locations: [String]) -> [String] {

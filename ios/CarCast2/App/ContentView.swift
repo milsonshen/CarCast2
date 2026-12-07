@@ -41,10 +41,14 @@ struct ContentView: View {
                 }
             }
             if !engine.detail.isEmpty {
-                Text(engine.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+                ScrollView {
+                    Text(engine.detail)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 180)
             }
             if engine.frames > 0 {
                 Text("已转发 \(engine.frames) 帧 · \(engine.mode) 模式")
@@ -61,6 +65,11 @@ struct ContentView: View {
                 Button("重新发现") { engine.discover() }
                     .buttonStyle(.bordered)
                     .disabled(!engine.running)
+
+                Button("诊断") {
+                    Task { await engine.diagnose() }
+                }
+                .buttonStyle(.bordered)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

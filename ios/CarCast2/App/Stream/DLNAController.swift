@@ -38,6 +38,77 @@ final class DLNAController {
         }.resume()
     }
 
+    // MARK: - 直连探测（SSDP 组播不通时的主路径）
+
+    /// 常见 UPnP 设备描述路径
+    static let descriptionPaths = [
+        "/description.xml", "/rootDesc.xml", "/upnp/description.xml",
+        "/DeviceDescription.xml", "/desc.xml", "/dmr.xml", "/",
+    ]
+
+    /// 常见 DLNA 服务端口
+    static let candidatePorts = [80, 49152, 49153, 8080, 9197]
+
+    private lazy var probeSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.2
+        cfg.timeoutIntervalForResource = 1.8
+        cfg.waitsForConnectivity = false
+        cfg.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: cfg)
+    }()
+
+    /// 直接对一个 IP 拉设备描述，拿到 AVTransport 服务就返回。
+    /// iOS 个人热点默认不转发 SSDP 组播，这条路是热点场景的唯一出路。
+    func probeHost(_ host: String, ports: [Int] = candidatePorts,
+                   paths: [String] = descriptionPaths) async -> Renderer? {
+        for port in ports {
+            for path in paths {
+                guard let url = URL(string: "http://\(host):\(port)\(path)") else { continue }
+                guard let (data, resp) = try? await probeSession.data(from: url),
+                      let http = resp as? HTTPURLResponse,
+                      http.statusCode == 200, data.count > 64 else { continue }
+                if let r = parseDescription(data, location: url.absoluteString) {
+                    return r
+                }
+            }
+        }
+        return nil
+    }
+
+    struct ProbeNote {
+        let url: String
+        let status: Int
+        let bytes: Int
+        let head: String
+    }
+
+    /// 诊断用：把每个探测点的状态码和响应首段抓回来，截图就能定位问题
+    func diagnose(_ host: String, ports: [Int] = [80, 49152, 49153],
+                  paths: [String] = Array(descriptionPaths.prefix(4))) async -> [ProbeNote] {
+        var notes: [ProbeNote] = []
+        for port in ports {
+            for path in paths {
+                guard let url = URL(string: "http://\(host):\(port)\(path)") else { continue }
+                do {
+                    let (data, resp) = try await probeSession.data(from: url)
+                    let http = resp as? HTTPURLResponse
+                    let head = String(data: data.prefix(100), encoding: .utf8)?
+                        .replacingOccurrences(of: "\r", with: " ")
+                        .replacingOccurrences(of: "\n", with: " ") ?? ""
+                    notes.append(ProbeNote(url: url.absoluteString,
+                                           status: http?.statusCode ?? -1,
+                                           bytes: data.count, head: head))
+                } catch {
+                    notes.append(ProbeNote(url: url.absoluteString,
+                                           status: -2, bytes: 0,
+                                           head: "\(error.localizedDescription)"))
+                }
+            }
+        }
+        return notes
+    }
+
     func parseDescription(_ xml: Data, location: String) -> Renderer? {
         let parser = XMLParser(data: xml)
         let d = DescriptionDelegate(baseURL: URL(string: location))
@@ -48,7 +119,26 @@ final class DLNAController {
         let connType = desc.services.first(where: { $0.contains("ConnectionManager") })
         let connURL = connType.flatMap { d.controlURLs[$0] }
         return Renderer(location: location, friendlyName: desc.friendlyName,
-                        serviceType: av, controlURL: control, connectionURL: connURL)
+                        serviceType: av,
+                        controlURL: DLNAController.rehost(control, like: location),
+                        connectionURL: connURL.map { DLNAController.rehost($0, like: location) })
+    }
+
+    /// 车机常在描述文档里写自己另一张网卡的地址（比如 192.168.1.5），
+    /// 而我们是从热点段 172.20.10.x 摸进去的。把 controlURL 的主机改成我们实际能到的那个，
+    /// 否则 SOAP 会打到不可达的地址上。
+    static func rehost(_ serviceURL: String, like location: String) -> String {
+        guard let loc = URL(string: location), let locHost = loc.host,
+              let u = URL(string: serviceURL), let sHost = u.host else { return serviceURL }
+        if sHost == locHost || sHost.hasPrefix("127.") || sHost == "localhost" {
+            return serviceURL
+        }
+        var comps = URLComponents(url: u, resolvingAgainstBaseURL: false)
+        comps?.host = locHost
+        if let locPort = loc.port, u.port == nil || u.port == 80 {
+            comps?.port = locPort
+        }
+        return comps?.url?.absoluteString ?? serviceURL
     }
 
     // MARK: - 能力探测（诊断）

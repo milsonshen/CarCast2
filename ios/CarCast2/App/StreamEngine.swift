@@ -277,17 +277,54 @@ final class StreamEngine: ObservableObject {
     /// 诊断：对着手填 IP 或本机网关跑一遍探测，把每个 URL 的状态码摊开
     func diagnose() async {
         let target = manualIP.trimmingCharacters(in: .whitespaces)
-        let host = target.isEmpty ? UDPDiscovery.preferredIPv4() : target
+        let myIP = UDPDiscovery.preferredIPv4()
+        let host = target.isEmpty ? myIP : target
         ui {
             self.status = "诊断 \(host)…"
             self.detail = "正在探测 80 / 49152 / 49153 的常见描述路径"
         }
-        let notes = await dlna.diagnose(host)
-        var lines: [String] = ["本机 IP: \(UDPDiscovery.preferredIPv4())", "探测目标: \(host)"]
-        for n in notes {
-            let tag = n.status == 200 ? "OK" : (n.status == -2 ? "ERR" : "\(n.status)")
-            lines.append("\(tag) \(n.url)  \(n.bytes)B  \(n.head.prefix(60))")
+
+        var lines: [String] = []
+        lines.append("本机地址: \(myIP)")
+        lines.append("全部网卡: " + UDPDiscovery.localIPv4Addresses().joined(separator: ", "))
+        lines.append("HTTP 端口: 8080   帧端口: 19999")
+        lines.append("——")
+
+        // 先确认自己的服务活着
+        if let u = URL(string: "http://127.0.0.1:8080/") {
+            if let (d, _) = try? await URLSession.shared.data(from: u) {
+                lines.append("OK  本机 HTTP 服务在线 (\(d.count)B)")
+            } else {
+                lines.append("ERR 本机 HTTP 服务不通，先点“启动”")
+            }
         }
+        lines.append("——")
+
+        let notes = await dlna.diagnose(host)
+        var denied = false
+        for n in notes {
+            let tag = n.status == 200 ? "OK " : (n.status == -2 ? "ERR" : "\(n.status)")
+            lines.append("\(tag) \(n.url)  \(n.bytes)B")
+            if !n.head.isEmpty { lines.append("     \(n.head.prefix(70))") }
+            let low = n.head.lowercased()
+            if low.contains("prohibited") || low.contains("offline")
+                || low.contains("not permitted") || low.contains("-1009") {
+                denied = true
+            }
+        }
+
+        lines.append("——")
+        if denied {
+            lines.append("判定：本地网络权限被拒。去 设置 → 隐私与安全性 → 本地网络")
+            lines.append("打开 CarCast 2 的开关，然后杀掉 App 重开。")
+        } else if notes.contains(where: { $0.status == 200 }) {
+            lines.append("判定：网络可达但没有 AVTransport 描述，")
+            lines.append("可能是端口/路径不对，把上面 OK 那行的内容发我。")
+        } else {
+            lines.append("判定：目标地址完全不可达。若 \(host) 是网关，")
+            lines.append("说明车机不在同一网段，请填车机的实际 IP。")
+        }
+
         let text = lines.joined(separator: "\n")
         ui {
             self.status = "诊断完成"

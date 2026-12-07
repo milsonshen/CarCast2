@@ -35,6 +35,7 @@ final class StreamEngine: ObservableObject {
     private var frameTotal: Int64 = 0
     private var hlsURL = ""
     private var liveURL = ""
+    private var sampleURL = ""
 
     /// 30fps 是上限：扩展已经节流过，这里只补一次关键帧节拍
     private var keyframeTick = 0
@@ -58,7 +59,16 @@ final class StreamEngine: ObservableObject {
         let ip = UDPDiscovery.preferredIPv4()
         liveURL = "http://\(ip):8080/live.ts"
         hlsURL = "http://\(ip):8080/live.m3u8"
+        sampleURL = "http://\(ip):8080/sample.mp4"
         ui { self.detail = "推流地址 \(self.liveURL)" }
+
+        // 测试片：让车机先能播一段普通 MP4，把“链路”和“直播流格式”两个变量拆开
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            if let f = try? SampleMovie.build() {
+                self.streamServer.sampleFile = f
+            }
+        }
 
         frameServer.onFrame = { [weak self] annexB, isKey in
             guard let self = self else { return }
@@ -272,6 +282,62 @@ final class StreamEngine: ObservableObject {
 
     func connect(to location: String) {
         cast(to: location, remaining: [])
+    }
+
+    /// 只推测试片（普通 MP4，有 Content-Length）。
+    /// 车机能播 → 发现/SOAP/HTTP 全通，问题只在直播流；
+    /// 车机不能播 → 它不接受第三方推送，得换思路。
+    func playSample() async {
+        guard dlna.renderer != nil || !manualIP.isEmpty else {
+            ui {
+                self.status = "先点启动"
+                self.detail = "需要先启动服务（占住 8080），再推测试片"
+            }
+            return
+        }
+        if streamServer.sampleFile == nil {
+            ui { self.status = "正在生成测试片…" }
+            for _ in 0..<40 where streamServer.sampleFile == nil {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if streamServer.sampleFile == nil {
+                    if let f = try? SampleMovie.build() { streamServer.sampleFile = f }
+                }
+            }
+        }
+        guard streamServer.sampleFile != nil else {
+            ui {
+                self.status = "测试片生成失败"
+                self.detail = "拿不到 /sample.mp4，见控制台日志"
+            }
+            return
+        }
+        let target = manualIP.trimmingCharacters(in: .whitespaces)
+        if dlna.renderer == nil, !target.isEmpty {
+            if let r = await dlna.probeHost(target) {
+                dlna.renderer = r
+                ui { self.connectedRenderer = r.friendlyName }
+            }
+        }
+        guard let r = dlna.renderer else {
+            ui {
+                self.status = "还没连上车机"
+                self.detail = "先在设备列表点一台，或手填车机 IP"
+            }
+            return
+        }
+        do {
+            try await dlna.startCast(url: sampleURL, mime: "video/mp4", title: "CarCast 测试片")
+            ui {
+                self.mode = "测试片"
+                self.status = "已推测试片给 \(r.friendlyName)"
+                self.detail = self.sampleURL
+            }
+        } catch {
+            ui {
+                self.status = "测试片推送失败"
+                self.detail = "\(error)"
+            }
+        }
     }
 
     /// 诊断：对着手填 IP 或本机网关跑一遍探测，把每个 URL 的状态码摊开

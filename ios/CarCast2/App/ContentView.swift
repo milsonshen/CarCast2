@@ -70,6 +70,12 @@ struct ContentView: View {
                     Task { await engine.diagnose() }
                 }
                 .buttonStyle(.bordered)
+
+                Button("推测试片") {
+                    Task { await engine.playSample() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!engine.running)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

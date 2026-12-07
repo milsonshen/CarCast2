@@ -18,6 +18,10 @@ final class LiveStreamServer {
     /// 分片器由引擎注入；nil 时只提供 /live.ts
     var segmenter: HLSSegmenter?
 
+    /// 测试片（普通 MP4，带 Content-Length）。
+    /// 先让车机播这个，用来判断“链路通不通”，与直播流格式无关。
+    var sampleFile: URL?
+
     private final class Client {
         let conn: NWConnection
         var headersSent = false
@@ -115,6 +119,7 @@ final class LiveStreamServer {
             <h2>CarCast 正在推流</h2>
             <p>HLS：<a style="color:#4ec9a8" href="/live.m3u8">/live.m3u8</a></p>
             <p>连续 TS：<a style="color:#4ec9a8" href="/live.ts">/live.ts</a></p>
+            <p>测试片：<a style="color:#4ec9a8" href="/sample.mp4">/sample.mp4</a></p>
             </body>
             """
             send(c, status: "200 OK", type: "text/html; charset=utf-8",
@@ -129,6 +134,37 @@ final class LiveStreamServer {
 
         case "/live.ts":
             beginLiveTS(c, headOnly: method == "HEAD")
+
+        case "/sample.mp4":
+            guard let f = sampleFile, let data = try? Data(contentsOf: f) else {
+                sendStatus(c, 404); return
+            }
+            // 部分车机会带 Range 头；不支持就回 200 全量，支持则回 206
+            if let range = parseRange(request, total: data.count) {
+                let slice = data.subdata(in: range)
+                var head = "HTTP/1.1 206 Partial Content\r\n"
+                head += "Content-Type: video/mp4\r\n"
+                head += "Content-Length: \(slice.count)\r\n"
+                head += "Content-Range: bytes \(range.lowerBound)-\(range.upperBound - 1)/\(data.count)\r\n"
+                head += "Accept-Ranges: bytes\r\n"
+                head += "Connection: close\r\n\r\n"
+                var out = Data(head.utf8)
+                if method != "HEAD" { out.append(slice) }
+                c.conn.send(content: out, completion: .contentProcessed { [weak self] _ in
+                    self?.drop(c.conn)
+                })
+            } else {
+                var head = "HTTP/1.1 200 OK\r\n"
+                head += "Content-Type: video/mp4\r\n"
+                head += "Content-Length: \(data.count)\r\n"
+                head += "Accept-Ranges: bytes\r\n"
+                head += "Connection: close\r\n\r\n"
+                var out = Data(head.utf8)
+                if method != "HEAD" { out.append(data) }
+                c.conn.send(content: out, completion: .contentProcessed { [weak self] _ in
+                    self?.drop(c.conn)
+                })
+            }
 
         default:
             // /segN.ts
@@ -147,6 +183,27 @@ final class LiveStreamServer {
     }
 
     // MARK: - 普通响应
+
+    /// 解析 "Range: bytes=START-END"，只支持单段
+    private func parseRange(_ request: String, total: Int) -> Range<Int>? {
+        for line in request.split(separator: "\r\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard name == "range" else { continue }
+            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard value.hasPrefix("bytes=") else { return nil }
+            value = String(value.dropFirst(6))
+            let parts = value.split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let start = Int(parts[0]) ?? 0
+            let endRaw = parts[1].trimmingCharacters(in: .whitespaces)
+            let end = endRaw.isEmpty ? total : (Int(endRaw) ?? total - 1) + 1
+            let lo = max(0, min(start, total))
+            let hi = max(lo, min(end, total))
+            return lo < hi ? lo..<hi : nil
+        }
+        return nil
+    }
 
     private func send(_ c: Client, status: String, type: String, body: Data,
                       headOnly: Bool, cache: String = "no-cache") {

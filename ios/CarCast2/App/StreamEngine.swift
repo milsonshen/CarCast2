@@ -24,11 +24,34 @@ final class StreamEngine: ObservableObject {
     private let muxer = TSMuxer(fps: 30)
     private let fmp4 = FMP4Muxer()
     private let segmenter = HLSSegmenter(maxSegments: 8)
-    private let recorder = SegmentRecorder()
+    /// 段长由设置页决定：换段越频繁，「一次 SetAVTransportURI 的空档」就越多。
+    /// 车机如果对换段敏感，把它调长（6→10）比改代码更快见效。
+    /// 用 var 而不是 let：段长是启动时读 UserDefaults 的，必须在 start() 里重建，
+    /// 否则改了滑杆得杀 App 才生效。
+    private var recorder = SegmentRecorder(segmentSeconds: StreamEngine.segmentSeconds,
+                                           maxSeconds: StreamEngine.segmentSeconds * 2,
+                                           keepSegments: 12,
+                                           width: ScreenEncoder.canvasWidth,
+                                           height: ScreenEncoder.canvasHeight,
+                                           fps: StreamEngine.fps)
     private let streamServer = LiveStreamServer(port: 8080)
     private let frameServer = FrameLinkServer()
     private let dlna = DLNAController()
     private let discovery = UDPDiscovery()
+
+    /// 存储键，和 ContentView 里的 @AppStorage 同一个
+    static let segmentSecondsKey = "segmentSeconds"
+
+    static var segmentSeconds: Double {
+        let v = UserDefaults.standard.double(forKey: segmentSecondsKey)
+        if v <= 0 { return 6.0 }
+        return min(max(v, 3.0), 15.0)
+    }
+
+    /// 名义帧率。ScreenEncoder、SegmentRecorder、MP4SegmentWriter 三处必须一致：
+    /// 分段封装靠它把 ReplayKit 的变帧率补成恒定帧率，任何一处对不上，
+    /// moov 里的 stts 就整体错位，车机判文件坏。
+    static let fps = 30
 
     private var transportWatch: Timer?
     private var ticker: Timer?
@@ -39,6 +62,7 @@ final class StreamEngine: ObservableObject {
     private var liveURL = ""
     private var mp4URL = ""
     private var sampleURL = ""
+    private var pipeTestURL = ""
     private var segmentBaseURL = ""
 
     // MARK: - 分段轮播状态
@@ -92,10 +116,56 @@ final class StreamEngine: ObservableObject {
         }
         recorder.onSegment = { [weak self] index, data, duration in
             guard let self = self else { return }
+            // 车机只会说"视频文件播放出错"。这行把盒子的真实形状打在 UI 上，
+            // 和"能播的测试片"逐项对照就知道差在哪：盒子顺序、moov 位置、声明时长。
             self.streamServer.note(
-                String(format: "段 #%d 就绪 %.2fs %.1fKB", index, duration, Double(data.count) / 1024))
+                String(format: "段 #%d 就绪 %.2fs %.1fKB | %@",
+                       index, duration, Double(data.count) / 1024,
+                       MP4SegmentWriter.summarize(data)))
             self.onSegmentReady(index: index, duration: duration)
         }
+        // 自检拦下的段：不推给车机，但必须在 UI 上露出来。
+        // 车机只会说"视频文件播放出错"，这句话没有任何信息量；
+        // 真正的原因在这里，而且是在手机本地测出来的，不用上车就能看到。
+        recorder.onReject = { [weak self] index, reason in
+            guard let self = self else { return }
+            self.streamServer.note("拦下 段#\(index) \(reason)")
+            self.ui {
+                self.status = "段 #\(index) 自检未通过，已拦下"
+                self.detail = reason + "\n\n这段不会推给车机。连续出现说明封装有问题，"
+                    + "把这段截图发我。"
+            }
+        }
+    }
+
+    /// 重建录制器：段长是从 UserDefaults 读的，改了滑杆必须重建才生效。
+    /// 回调也要重新绑——旧的 recorder 被换掉后，它的事件不会再有人收。
+    private func rebuildRecorder() {
+        let secs = StreamEngine.segmentSeconds
+        let r = SegmentRecorder(segmentSeconds: secs, maxSeconds: secs * 2, keepSegments: 12,
+                                width: ScreenEncoder.canvasWidth,
+                                height: ScreenEncoder.canvasHeight,
+                                fps: StreamEngine.fps)
+        r.onSegment = { [weak self] index, data, duration in
+            guard let self = self else { return }
+            self.streamServer.note(
+                String(format: "段 #%d 就绪 %.2fs %.1fKB | %@",
+                       index, duration, Double(data.count) / 1024,
+                       MP4SegmentWriter.summarize(data)))
+            self.onSegmentReady(index: index, duration: duration)
+        }
+        r.onReject = { [weak self] index, reason in
+            guard let self = self else { return }
+            self.streamServer.note("拦下 段#\(index) \(reason)")
+            self.ui {
+                self.status = "段 #\(index) 自检未通过，已拦下"
+                self.detail = reason + "\n\n这段不会推给车机。连续出现说明封装有问题，"
+                    + "把这段截图发我。"
+            }
+        }
+        recorder = r
+        streamServer.recorder = r
+        streamServer.note(String(format: "段长 %.1fs", secs))
     }
 
     private func ui(_ block: @escaping () -> Void) {
@@ -109,6 +179,7 @@ final class StreamEngine: ObservableObject {
         running = true
         ui { self.status = "启动中…" }
         UIApplication.shared.isIdleTimerDisabled = true
+        rebuildRecorder()
 
         let ip = UDPDiscovery.preferredIPv4()
         baseURL = "http://\(ip):8080"
@@ -116,6 +187,7 @@ final class StreamEngine: ObservableObject {
         hlsURL = "http://\(ip):8080/live.m3u8"
         mp4URL = "http://\(ip):8080/live.mp4"
         sampleURL = "http://\(ip):8080/sample.mp4"
+        pipeTestURL = "http://\(ip):8080/pipetest.mp4"
         segmentBaseURL = "http://\(ip):8080/seg"
         ui { self.detail = "推流地址 \(self.segmentBaseURL)0.mp4" }
 
@@ -124,6 +196,14 @@ final class StreamEngine: ObservableObject {
             guard let self = self else { return }
             if let f = try? SampleMovie.build() {
                 self.streamServer.sampleFile = f
+            }
+            // 管线自检片：走和直播完全一样的封装路径（ScreenEncoder → MP4SegmentWriter）。
+            // 车机能不能播它，直接判定故障是在封装链还是在投送时序。
+            if let d = try? PipeTestMovie.build() {
+                self.streamServer.pipeTestData = d
+                self.streamServer.note("自检片就绪 \(d.count / 1024)KB")
+            } else {
+                self.streamServer.note("自检片生成失败")
             }
         }
 
@@ -414,6 +494,66 @@ final class StreamEngine: ObservableObject {
         }
     }
 
+    /// 只推"管线自检片"：走和直播**完全相同**的封装路径造出来的 MP4。
+    ///
+    /// 这是把故障范围砍一半的那一刀：
+    ///   能播 → 封装链没问题，问题在投送时序（换段打断）或码流实时性
+    ///   不能播 → 封装链产出的文件车机就不认，去改封装，别再动时序
+    /// 它和 /sample.mp4 的差别只有一处：样本缓冲是我们自己造的（passthrough），
+    /// 而测试片是 Apple 的 PixelBufferAdaptor 造的。
+    func playPipeTest() async {
+        guard dlna.renderer != nil || !manualIP.isEmpty else {
+            ui {
+                self.status = "先点启动"
+                self.detail = "需要先启动服务（占住 8080），再推自检片"
+            }
+            return
+        }
+        if streamServer.pipeTestData == nil {
+            ui { self.status = "正在生成自检片…" }
+            for _ in 0..<80 where streamServer.pipeTestData == nil {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if streamServer.pipeTestData == nil {
+                    if let d = try? PipeTestMovie.build() { streamServer.pipeTestData = d }
+                }
+            }
+        }
+        guard let data = streamServer.pipeTestData else {
+            ui {
+                self.status = "自检片生成失败"
+                self.detail = "拿不到 /pipetest.mp4，见日志"
+            }
+            return
+        }
+        let target = manualIP.trimmingCharacters(in: .whitespaces)
+        if dlna.renderer == nil, !target.isEmpty {
+            if let r = await dlna.probeHost(target) {
+                dlna.renderer = r
+                ui { self.connectedRenderer = r.friendlyName }
+            }
+        }
+        guard let r = dlna.renderer else {
+            ui {
+                self.status = "还没连上车机"
+                self.detail = "先在设备列表点一台，或手填车机 IP"
+            }
+            return
+        }
+        do {
+            try await dlna.startCast(url: pipeTestURL, mime: "video/mp4", title: "CarCast 自检片")
+            ui {
+                self.mode = "自检片"
+                self.status = "已推自检片给 \(r.friendlyName)"
+                self.detail = "\(self.pipeTestURL)  \(data.count / 1024)KB"
+            }
+        } catch {
+            ui {
+                self.status = "自检片推送失败"
+                self.detail = "\(error)"
+            }
+        }
+    }
+
     /// 诊断：对着手填 IP 或本机网关跑一遍探测，把每个 URL 的状态码摊开
     func diagnose() async {
         let target = manualIP.trimmingCharacters(in: .whitespaces)
@@ -481,7 +621,28 @@ final class StreamEngine: ObservableObject {
         }
         lines.append("——")
         lines.append("分段录制: 已产出 \(recorder.produced) 段，可访问 \(recorder.readyCount) 段")
+        let inv = recorder.inventory()
+        if inv.isEmpty {
+            lines.append("(没有通过自检的段)")
+        } else {
+            for s in inv.suffix(5) {
+                lines.append(String(format: "  #%d  %.2fs  %.0fKB",
+                                    s.index, s.seconds, Double(s.bytes) / 1024))
+            }
+        }
+        let rej = recorder.rejectList()
+        if !rej.isEmpty {
+            lines.append("—— 被自检拦下的段")
+            for r in rej.suffix(4) { lines.append("  #\(r.index)  \(r.reason)") }
+            lines.append("→ 这些段本来会直接推给车机，车机只会说「视频文件播放出错」。")
+        }
         lines.append("fMP4 init: \(fmp4.initSegment?.count ?? 0)B   HLS 分片: \(segmenter.count)")
+        lines.append("自检片: \(streamServer.pipeTestData.map { "\($0.count / 1024)KB" } ?? "未生成")")
+        if dlna.soapFailures > 0 {
+            lines.append("SOAP 失败 \(dlna.soapFailures) 次，最近：\(dlna.lastSoapNote)")
+            lines.append("→ 若出现 -1005（连接中断），是车机单连接被我们并发打爆，")
+            lines.append("  已改为串行 + 重试；仍失败说明它连一次都不给。")
+        }
 
         let text = lines.joined(separator: "\n")
         ui {
@@ -566,6 +727,8 @@ final class StreamEngine: ObservableObject {
         if index > pushedSegment {
             pendingSegment = index
         }
+        // 段长变了就重排一次，否则节奏会一直按第一段的长度走
+        if casted, segmentTimer != nil { scheduleNextSegment(after: lastSegmentDuration) }
     }
 
     /// 把第 index 段推给车机
@@ -616,12 +779,23 @@ final class StreamEngine: ObservableObject {
     /// 按本段时长排一次切换。
     ///
     /// 优先用 DLNA 的 SetNextAVTransportURI 把下一段**预先挂进播放队列**：
-    /// 车机放完当前段自己切过去，中间没有空档。车机不支持这个 action 时
-    /// 退回"快播完时重推"的老办法。
+    /// 车机放完当前段自己切过去，中间没有空档。
+    ///
+    /// 车机不支持这个 action 时**不能再"快到点时强推"**：那次强推会打断
+    /// 正在播的段，车机看到 URI 在一段还没播完时被换掉，报的就是「播放失败」。
+    /// 支持不了排队就老实等它自然播完（transportWatch 会看到 STOPPED），再推下一段。
     private func scheduleNextSegment(after seconds: Double) {
+        // 调用点可能来自 Task（全局并发执行器）而不是主线程。
+        // RunLoop.main.add 必须在主线程做，否则定时器挂不上、换段就永远不发生，
+        // 表现是"第一段播完就停住"。
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.scheduleNextSegment(after: seconds)
+            }
+            return
+        }
         segmentTimer?.invalidate()
-        // 提前 0.4 秒排，给 SOAP 一个来回的时间
-        let delay = max(1.0, seconds - 0.4)
+        let delay = max(1.0, seconds - 0.3)
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             guard let self = self, self.running else { return }
             Task { await self.queueOrAdvance() }
@@ -630,50 +804,42 @@ final class StreamEngine: ObservableObject {
         segmentTimer = t
     }
 
-    /// 到点：先把下一段挂进队列；挂不上就直接重推
+    /// 到点：只尝试"排队"，排不上就交给 transportWatch 等自然结束
     private func queueOrAdvance() async {
         guard running, casted else { return }
+        // 已经排进去了，只是车机还没播到：别重复排同一个 URI
+        if nextQueued > currentSegment, recorder.segment(nextQueued) != nil {
+            scheduleNextSegment(after: 1.5)
+            return
+        }
         guard let next = nextSegmentIndex() else {
-            // 新段还没好：晚点再试。车机会把当前段循环播完再停，画面不会立刻黑
             scheduleNextSegment(after: 1.5)
             return
         }
         let url = "\(segmentBaseURL)\(next).mp4"
         do {
             try await dlna.queueNext(url: url, mime: "video/mp4", title: "iPhone 第\(next)段")
-            // 排队成功：车机放完当前段会自己切过去。按段长继续排下一轮，
-            // 段号乐观前移——万一它没切，transportWatch 看到 STOPPED 会拉回来。
             nextQueued = next
-            currentSegment = next
-            pushedSegment = max(pushedSegment, next)
-            pendingSegment = -1
-            segPlayStart = CFAbsoluteTimeGetCurrent()
-            if transportWatch == nil { startTransportWatch() }
+            streamServer.note("段#\(next) 已排队（车机放完当前段自动接）")
             scheduleNextSegment(after: lastSegmentDuration)
         } catch {
-            // 不支持排队：直接强推
-            pushSegment(next)
+            // 不支持排队：什么都不做，等当前段真的播完
+            streamServer.note("段#\(next) 排队不受支持，等当前段播完再推")
+            scheduleNextSegment(after: 1.5)
         }
     }
 
     /// 找一段还没播过的、且比当前新的段
     private func nextSegmentIndex() -> Int? {
+        // 已排队但没被采纳的优先——它本来就是下一段
+        if nextQueued > currentSegment, recorder.segment(nextQueued) != nil {
+            return nextQueued
+        }
         if pendingSegment > currentSegment, recorder.segment(pendingSegment) != nil {
             return pendingSegment
         }
         guard let latest = recorder.latestIndex, latest > currentSegment else { return nil }
         return latest
-    }
-
-    /// 切到下一段；如果还没有更新的段，就重复播当前段（车机画面不会黑）
-    private func advanceSegment() {
-        guard running, casted else { return }
-        if let next = nextSegmentIndex() {
-            pushSegment(next)
-        } else {
-            // 新段还没好：重推当前段，让它循环，等下一段就绪
-            scheduleNextSegment(after: lastSegmentDuration)
-        }
     }
 
 
@@ -692,33 +858,37 @@ final class StreamEngine: ObservableObject {
         }
     }
 
-    /// 车机停在 STOPPED 超过一个轮询间隔，说明它没自己切到下一段：把最新的推上去。
+    /// 车机停在 STOPPED，说明它这段播完了（或从来没起来）：把下一段推上去。
     ///
-    /// 这套逻辑是分段模式的兜底：正常情况 SetNextAVTransportURI 会让车机自动续播，
-    /// 但很多车机不支持这个 action（返回 501），此时它放完一段就 STAYS 在 STOPPED。
-    /// 只要录制器还在出新段，就说明广播是活的，重推是有意义的。
+    /// 这套逻辑是分段模式的主驱动，不是兜底：车机是文件式播放器，
+    /// 一段放完就是 STOPPED，必须有人推下一段。支持 SetNextAVTransportURI 的车机
+    /// 会自己切过去，这时轮询到的是 PLAYING，不会误触发。
+    ///
+    /// 判停条件用"距上次推流已过 1.5 秒"，而不是"连续两次 STOPPED"：
+    /// 5 秒的段等 6 秒才确认，下一段会明显迟到，中间黑屏。
     private func startTransportWatch() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.transportWatch?.invalidate()
-            var stoppedCount = 0
-            let t = Timer(timeInterval: 3, repeats: true) { [weak self] timer in
+            let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
                 guard let self = self, self.running else { timer.invalidate(); return }
                 Task {
                     guard let state = await self.dlna.transportState() else { return }
+                    let idle = CFAbsoluteTimeGetCurrent() - self.segPlayStart
+                    guard idle > 1.5 else { return }
                     if state == "STOPPED" || state == "NO_MEDIA_PRESENT" {
-                        stoppedCount += 1
-                        // 连续两次判停（约 6 秒）才重推，避免刚切段时的瞬时状态触发抖动
-                        if stoppedCount >= 2, self.recorder.readyCount >= 1 {
-                            stoppedCount = 0
-                            if let next = self.nextSegmentIndex() {
-                                self.pushSegment(next)
-                            } else if let latest = self.recorder.latestIndex {
-                                self.pushSegment(latest)
-                            }
+                        // 排队成功但车机没接：清掉这个标记，让 nextSegmentIndex 重新给段
+                        if self.nextQueued > self.currentSegment {
+                            self.streamServer.note(
+                                "段#\(self.nextQueued) 排队未被采纳，改直推")
+                            self.nextQueued = -1
                         }
-                    } else {
-                        stoppedCount = 0
+                        if let next = self.nextSegmentIndex() {
+                            self.pushSegment(next)
+                        } else if let latest = self.recorder.latestIndex,
+                                  latest != self.currentSegment {
+                            self.pushSegment(latest)
+                        }
                     }
                 }
             }

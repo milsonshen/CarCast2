@@ -16,6 +16,12 @@ import Foundation
 /// 的普通 URL → 播完这段立刻推下一段。牺牲换段时的一次短暂停顿，换回"能被解码"。
 ///
 /// 分段边界永远落在 IDR 上：每段都以关键帧开头，才能独立解码、独立播放。
+///
+/// ## 出厂前自检
+///
+/// 每段在发布之前都会被 `SegmentVerifier` 在本机真解一遍，并且核对
+/// moov 里声明的时长和实际录了多久。不通过就**不发出去**，把原因交给 UI。
+/// 车机对坏文件的反馈只有一句话，与其上车猜一次，不如在手机上先拦住。
 final class SegmentRecorder {
     /// 一段的目标时长（秒）
     let segmentSeconds: Double
@@ -26,6 +32,9 @@ final class SegmentRecorder {
     /// 画布尺寸，与编码器一致
     let width: Int
     let height: Int
+    /// 名义帧率。必须和 ScreenEncoder 的 fps 一致——MP4SegmentWriter 靠它把
+    /// 变帧率补成恒定帧率，两边不一致整段的时间轴就全错。
+    let fps: Int
 
     private var writer: MP4SegmentWriter
     /// 跨段保留的参数集（VideoToolbox 只在第一个 IDR 上带 SPS/PPS）
@@ -38,12 +47,16 @@ final class SegmentRecorder {
 
     /// 段号 → 字节。只留最近 keepSegments 段，其余释放。
     private(set) var segments: [Int: Data] = [:]
-    /// 段号 → 时长（秒），投送时用来算"快播完了"
+    /// 段号 → 时长（秒，取自实测墙钟，用于投放节奏）
     private(set) var durations: [Int: Double] = [:]
+    /// 段号 → 被拦下的原因（自检不通过的段不会进 segments）
+    private(set) var rejects: [Int: String] = [:]
     private let lock = NSLock()
 
-    /// 新段完成回调（段号、字节、时长）
+    /// 新段完成回调（段号、字节、时长）——**自检通过后**才回调
     var onSegment: ((Int, Data, Double) -> Void)?
+    /// 段被拦下（段号、原因）
+    var onReject: ((Int, String) -> Void)?
 
     /// 已产出的段数（含已被淘汰的）
     var produced: Int {
@@ -51,18 +64,22 @@ final class SegmentRecorder {
         return segIndex
     }
 
+    /// 自检拦截是否开启。关掉只用于对照实验。
+    var verifyBeforePublish = true
+
     init(segmentSeconds: Double = 5.0,
          maxSeconds: Double = 12.0,
          keepSegments: Int = 12,
          width: Int = 1280,
-         height: Int = 720) {
+         height: Int = 720,
+         fps: Int = 30) {
         self.segmentSeconds = max(2.0, segmentSeconds)
         self.maxSeconds = max(self.segmentSeconds, maxSeconds)
         self.keepSegments = max(2, keepSegments)
         self.width = width
         self.height = height
-        let w = MP4SegmentWriter(width: width, height: height)
-        self.writer = w
+        self.fps = max(1, min(fps, 60))
+        self.writer = MP4SegmentWriter(width: width, height: height, fps: self.fps)
     }
 
     /// 换新 writer，并把上一段的 SPS/PPS 带过去。
@@ -71,7 +88,7 @@ final class SegmentRecorder {
     /// 每段都是独立文件，参数集必须继承，否则第 2 段起建不出 format description，
     /// 整段静默作废（表现为车机一直在放第 0 段）。
     private func newWriter() -> MP4SegmentWriter {
-        let w = MP4SegmentWriter(width: width, height: height)
+        let w = MP4SegmentWriter(width: width, height: height, fps: fps)
         w.seedParameterSets(sps: knownSPS, pps: knownPPS)
         return w
     }
@@ -87,9 +104,10 @@ final class SegmentRecorder {
         lock.lock()
         segments.removeAll()
         durations.removeAll()
+        rejects.removeAll()
         knownSPS = nil
         knownPPS = nil
-        writer = MP4SegmentWriter(width: width, height: height)
+        writer = MP4SegmentWriter(width: width, height: height, fps: fps)
         segStart = -1
         segIndex = 0
         lastFedSeconds = -1
@@ -119,6 +137,24 @@ final class SegmentRecorder {
         return segments.count
     }
 
+    /// 最近一次被拦下的原因，UI 直接显示
+    var lastRejectReason: String? {
+        lock.lock(); defer { lock.unlock() }
+        return rejects.values.last
+    }
+
+    /// 诊断用：已就绪段的清单（段号、字节、实录时长）
+    func inventory() -> [(index: Int, bytes: Int, seconds: Double)] {
+        lock.lock(); defer { lock.unlock() }
+        return segments.keys.sorted().map { ($0, segments[$0]?.count ?? 0, durations[$0] ?? 0) }
+    }
+
+    /// 诊断用：被拦下的段
+    func rejectList() -> [(index: Int, reason: String)] {
+        lock.lock(); defer { lock.unlock() }
+        return rejects.keys.sorted().map { ($0, rejects[$0] ?? "") }
+    }
+
     /// 喂一帧
     ///
     /// 分段策略：
@@ -133,6 +169,7 @@ final class SegmentRecorder {
             // 时间回退（广播重启）：丢掉旧段，重新开始
             segments.removeAll()
             durations.removeAll()
+            rejects.removeAll()
             writer = newWriter()
             segStart = -1
         }
@@ -175,9 +212,10 @@ final class SegmentRecorder {
     /// 同步等封装完成会卡住收帧队列，直接表现为画面卡顿。
     private func flushLocked(elapsed: Double) {
         let old = writer
+        let encoded = old.encodedSeconds        // 时间轴上真正写了多长
         writer = newWriter()
         guard old.sampleCount > 0 else { return }
-        let duration = max(elapsed, 0.1)
+        let wall = max(elapsed, 0.1)
         // 段号在**切段时**就分配好。异步封装的完成顺序不保证，如果在回调里
         // 才编号，两个几乎同时完成的段可能拿到反序的号，播放顺序就乱了。
         let n = segIndex
@@ -185,29 +223,101 @@ final class SegmentRecorder {
 
         old.finish { [weak self] data in
             guard let self = self, let data = data else { return }
-            // 发出去之前先自检一遍盒子结构。车机只会说"视频文件播放出错"，
-            // 有这条日志才知道到底是哪一段、哪种畸形。
-            if let problem = MP4SegmentWriter.validate(data) {
-                print("[SegmentRecorder] 段 #\(n) 结构异常：\(problem)  大小 \(data.count)B")
-            } else if n < 3 {
-                print("[SegmentRecorder] 段 #\(n) 自检通过 \(data.count)B")
+            // 这里可能**同步**发生在 flushLocked 内（writer 不可用时 finish 直接回调 nil），
+            // 而 flushLocked 正持着 self.lock。所以先跳到别的队列再碰锁，
+            // 否则就是自己等自己，整条收帧链僵死。
+            DispatchQueue.global(qos: .utility).async {
+                self.handleFinished(n, data: data, wall: wall, expected: encoded)
             }
-            self.lock.lock()
-            self.segments[n] = data
-            self.durations[n] = duration
-            let cutoff = self.segIndex - self.keepSegments
-            if cutoff > 0 {
-                let stale = self.segments.keys.filter { $0 < cutoff }
-                for key in stale {
-                    self.segments.removeValue(forKey: key)
-                    self.durations.removeValue(forKey: key)
-                }
-            }
-            self.lock.unlock()
+        }
+    }
 
-            DispatchQueue.main.async {
-                self.onSegment?(n, data, duration)
+    private func handleFinished(_ n: Int, data: Data, wall: Double, expected: Double) {
+        // 0) 现场留痕：车机只会说"播放出错"，这行盒子序列是唯一能对照的证据
+        print("[SegmentRecorder] 段 #\(n) \(MP4SegmentWriter.summarize(data))")
+
+        // 1) 结构自检
+        if let problem = MP4SegmentWriter.validate(data) {
+            print("[SegmentRecorder] 段 #\(n) 结构异常：\(problem)  \(data.count)B")
+            reject(n, "结构异常：\(problem)", expected)
+            return
+        }
+
+        // 2) 时长对账：moov 声明的时长必须和**写进去的样本时长**对得上。
+        //
+        //    基准用 expected（样本数/帧率）而不是墙钟 wall：补帧被 maxFill 截断时
+        //    两者本来就会不等，拿 wall 去比会把正常段判成「时间轴错位」。
+        //    真出问题（stts 算错）时 declared 会和 expected 差出一大截，照样拦得住。
+        var reported = expected
+        if let declared = MP4SegmentWriter.declaredDuration(data) {
+            reported = declared
+            let ratio = declared / max(expected, 0.1)
+            if ratio < 0.6 || ratio > 1.8 {
+                let msg = String(format: "时间轴错位：声明 %.2fs / 样本 %.2fs", declared, expected)
+                print("[SegmentRecorder] 段 #\(n) \(msg)")
+                reject(n, msg, expected)
+                return
             }
+        }
+
+        // 3) 真解码自检
+        verifyThenPublish(n, data: data, wall: wall, reported: reported)
+    }
+
+    private func verifyThenPublish(_ n: Int, data: Data, wall: Double, reported: Double) {
+        guard verifyBeforePublish else {
+            publish(n, data: data, duration: reported)
+            return
+        }
+        // 真解码要几十到几百毫秒，绝不能占着收帧链。走全局队列而不是 Task：
+        // 这里持有 NSLock、又是从 VT 回调链下来的，用 GCD 边界最简单也最不容易踩重入。
+        DispatchQueue.global(qos: .utility).async {
+            let problem = SegmentVerifier.problemSync(data)
+            if let problem = problem {
+                print("[SegmentRecorder] 段 #\(n) 解不出来：\(problem)")
+                self.reject(n, "解不出来：\(problem)", reported)
+                return
+            }
+            if n < 3 {
+                print(String(format: "[SegmentRecorder] 段 #%d 自检通过 %dB %.2fs",
+                             n, data.count, reported))
+            }
+            // 发布时用**时间轴时长**而不是墙钟：换段节奏要跟车机真正播放的长度对齐，
+            // 否则补帧截断过的段会让下一次切换提前，打断还在播的那段。
+            self.publish(n, data: data, duration: reported)
+        }
+    }
+
+    private func publish(_ n: Int, data: Data, duration: Double) {
+        lock.lock()
+        segments[n] = data
+        durations[n] = duration
+        let cutoff = segIndex - keepSegments
+        if cutoff > 0 {
+            let stale = segments.keys.filter { $0 < cutoff }
+            for key in stale {
+                segments.removeValue(forKey: key)
+                durations.removeValue(forKey: key)
+            }
+        }
+        lock.unlock()
+
+        DispatchQueue.main.async {
+            self.onSegment?(n, data, duration)
+        }
+    }
+
+    private func reject(_ n: Int, _ reason: String, _ duration: Double) {        lock.lock()
+        rejects[n] = reason
+        // 只留最近 6 条，避免无限增长
+        if rejects.count > 6 {
+            for k in rejects.keys.sorted().prefix(rejects.count - 6) {
+                rejects.removeValue(forKey: k)
+            }
+        }
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.onReject?(n, reason)
         }
     }
 

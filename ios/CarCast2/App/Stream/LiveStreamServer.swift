@@ -32,6 +32,8 @@ final class LiveStreamServer {
 
     /// 测试片（普通 MP4，带 Content-Length）
     var sampleFile: URL?
+    /// 管线自检片（走 ScreenEncoder → MP4SegmentWriter passthrough，内存里）
+    var pipeTestData: Data?
 
     /// 请求流水，最多留 40 条，UI 直接展示
     private var log: [String] = []
@@ -195,6 +197,7 @@ final class LiveStreamServer {
             <p>HLS：<a style="color:#4ec9a8" href="/live.m3u8">/live.m3u8</a></p>
             <p>连续 TS：<a style="color:#4ec9a8" href="/live.ts">/live.ts</a></p>
             <p>测试片：<a style="color:#4ec9a8" href="/sample.mp4">/sample.mp4</a></p>
+            <p>管线自检片：<a style="color:#4ec9a8" href="/pipetest.mp4">/pipetest.mp4</a></p>
             </body>
             """
             send(c, status: "200 OK", type: "text/html; charset=utf-8",
@@ -215,6 +218,13 @@ final class LiveStreamServer {
 
         case "/sample.mp4":
             guard let f = sampleFile, let data = try? Data(contentsOf: f) else {
+                sendStatus(c, 404); return
+            }
+            sendFile(c, data: data, type: "video/mp4", method: method, request: request)
+
+        case "/pipetest.mp4":
+            guard let data = pipeTestData, data.count > 1024 else {
+                note("404 /pipetest.mp4（自检片还没生成）")
                 sendStatus(c, 404); return
             }
             sendFile(c, data: data, type: "video/mp4", method: method, request: request)
@@ -257,38 +267,55 @@ final class LiveStreamServer {
     }
 
     /// 发一个内存里的完整文件，支持 Range
+    ///
+    /// 分块发送而不是一次 `send` 整个文件：一段 5 秒 720p 的 MP4 大约 1.5MB。
+    /// 一次性丢给 NWConnection，内核发送缓冲会被瞬间灌满，而我们紧接着就 cancel
+    /// 连接（Content-Length 够数了）。海量数据还在缓冲里就被 cancel，
+    /// 在车机侧看到的就是"下到一半连接断了"——报的恰好是"视频文件播放出错"。
+    /// 所以按 64KB 一块、等每块 contentProcessed 回来再发下一块，
+    /// 保证连接活到最后一个字节真的写了出去。
     private func sendFile(_ c: Client, data: Data, type: String, method: String,
                           request: String = "", cache: String = "no-cache") {
-        if let range = parseRange(request, total: data.count) {
-            let slice = data.subdata(in: range)
-            var head = "HTTP/1.1 206 Partial Content\r\n"
+        let range = parseRange(request, total: data.count)
+        let slice = range.map { data.subdata(in: $0) } ?? data
+        var head: String
+        if let r = range {
+            head = "HTTP/1.1 206 Partial Content\r\n"
             head += "Content-Type: \(type)\r\n"
             head += "Content-Length: \(slice.count)\r\n"
-            head += "Content-Range: bytes \(range.lowerBound)-\(range.upperBound - 1)/\(data.count)\r\n"
-            head += "Accept-Ranges: bytes\r\n"
-            head += "Cache-Control: \(cache)\r\n"
-            head += "Connection: close\r\n\r\n"
-            var out = Data(head.utf8)
-            if method != "HEAD" { out.append(slice) }
-            lock.lock(); c.headersSent = true; lock.unlock()
-            c.conn.send(content: out, completion: .contentProcessed { [weak self] _ in
-                self?.addSent(c, out.count)
-                self?.drop(c.conn)
-            })
-            return
+            head += "Content-Range: bytes \(r.lowerBound)-\(r.upperBound - 1)/\(data.count)\r\n"
+        } else {
+            head = "HTTP/1.1 200 OK\r\n"
+            head += "Content-Type: \(type)\r\n"
+            head += "Content-Length: \(data.count)\r\n"
         }
-        var head = "HTTP/1.1 200 OK\r\n"
-        head += "Content-Type: \(type)\r\n"
-        head += "Content-Length: \(data.count)\r\n"
         head += "Accept-Ranges: bytes\r\n"
         head += "Cache-Control: \(cache)\r\n"
         head += "Connection: close\r\n\r\n"
+
         var out = Data(head.utf8)
-        if method != "HEAD" { out.append(data) }
+        if method != "HEAD" { out.append(slice) }
         lock.lock(); c.headersSent = true; lock.unlock()
-        c.conn.send(content: out, completion: .contentProcessed { [weak self] _ in
-            self?.addSent(c, out.count)
-            self?.drop(c.conn)
+        pump(c, out, 0)
+    }
+
+    /// 按 64KB 顺序把 out 推完，最后再关连接
+    private func pump(_ c: Client, _ out: Data, _ offset: Int) {
+        let chunkSize = 64 * 1024
+        guard offset < out.count else {
+            drop(c.conn)
+            return
+        }
+        let end = min(offset + chunkSize, out.count)
+        let chunk = out.subdata(in: offset..<end)
+        c.conn.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard let self = self else { return }
+            if error != nil {
+                self.close(c.conn, reason: "write err")
+                return
+            }
+            self.addSent(c, chunk.count)
+            self.pump(c, out, end)
         })
     }
 

@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var engine = StreamEngine()
     @State private var manual = ""
+    @AppStorage(StreamEngine.segmentSecondsKey) private var segmentSeconds: Double = 6.0
 
     var body: some View {
         NavigationStack {
@@ -11,6 +12,7 @@ struct ContentView: View {
                     statusCard
                     broadcastCard
                     deviceCard
+                    tuningCard
                     manualCard
                 }
                 .padding(16)
@@ -70,12 +72,22 @@ struct ContentView: View {
                     Task { await engine.diagnose() }
                 }
                 .buttonStyle(.bordered)
-
+            }
+            // 两个投送按钮单独一行：并排放五个会挤成省略号
+            HStack(spacing: 12) {
                 Button("推测试片") {
                     Task { await engine.playSample() }
                 }
                 .buttonStyle(.bordered)
                 .disabled(!engine.running)
+
+                Button("推自检片") {
+                    Task { await engine.playPipeTest() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!engine.running)
+
+                Spacer()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -147,6 +159,35 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                 }
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - 调参
+
+    /// 段长是这套方案里唯一一个"车机敏感度"旋钮。
+    ///
+    /// 换段就是一次 SetAVTransportURI，车机在这一刻要重新打开一个 URI、重新建解码器。
+    /// 5 秒一段 = 每分钟 12 次这种抖动。有的车机完全无感，有的每次都停半秒。
+    /// 与其改代码重装，不如让它可调：卡就把段拉长，延迟敏感就缩短。
+    private var tuningCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("段长").font(.headline)
+                Spacer()
+                Text(String(format: "%.1f s", segmentSeconds))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Color(red: 0.24, green: 0.78, blue: 0.64))
+            }
+            Slider(value: $segmentSeconds, in: 3...15, step: 1)
+                .disabled(engine.running)
+            Text(engine.running
+                 ? "改段长需要先停止，再启动"
+                 : "换段越频繁，车机重新开始的次数越多。播放有停顿就拉长。")
+                .font(.caption2)
+                .foregroundStyle(Color(white: 0.45))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)

@@ -1,10 +1,54 @@
 import Foundation
 
+/// 串行闸门：同一时刻只放一个 SOAP 请求过去。
+///
+/// 为什么必须有：车机那侧的 UPnP 服务是**单连接**的。我们这边同时在跑
+///   - 推段：SetAVTransportURI / Play
+///   - 轮询：GetTransportInfo 每秒一次
+///   - 排队：SetNextAVTransportURI
+/// 三路并发打到同一个 controlURL 时，车机会直接掐掉其中一条，
+/// URLSession 报的就是 `NSURLErrorDomain -1005 网络连接已中断`——
+/// 用户看到的「投屏失败」很可能就是它，而不是码流有问题。
+///
+/// 用一个先进先出的续体队列实现，调用方 `await acquire()`、用完 `release()`。
+/// 不要用 NSLock：跨 await 持锁就是死锁。
+final class AsyncGate {
+    private let lock = NSLock()
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func acquire() async {
+        lock.lock()
+        if !busy {
+            busy = true
+            lock.unlock()
+            return
+        }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            waiters.append(c)
+            lock.unlock()
+        }
+    }
+
+    func release() {
+        lock.lock()
+        if waiters.isEmpty {
+            busy = false
+            lock.unlock()
+        } else {
+            let next = waiters.removeFirst()
+            lock.unlock()
+            next.resume()
+        }
+    }
+}
+
 /// DLNA 控制点：解析 LOCATION XML → 探测 Sink 能力 → SOAP AVTransport 推流。
 /// 兼容策略（对齐 OpenXPlay-Stream 的实测经验）：
 ///  - SetAVTransportURI 带 DIDL-Lite metadata 失败时，去掉 metadata 重试
 ///  - Play 遇到 UPnP 错误码 701（Transition not available）时重试数次
 ///  - ConnectionManager GetProtocolInfo 只做诊断，不因 Sink 不宣告 video/mp2t 就放弃
+///  - 所有 SOAP 请求串行化；传输层瞬时错误（-1005/-1001/-1009）换新连接重试
 final class DLNAController {
     struct Renderer {
         let location: String
@@ -19,12 +63,23 @@ final class DLNAController {
     private(set) var sinkProtocolInfo: String = ""
     private let session: URLSession
     private var lastError: String = ""
+    /// SOAP 串行闸门：车机侧只吃单连接，并发会被掐
+    private let gate = AsyncGate()
+    /// 诊断用：累计的 SOAP 失败计数，UI 显示
+    private(set) var soapFailures = 0
+    private(set) var lastSoapNote = ""
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 6
         cfg.timeoutIntervalForResource = 8
         cfg.waitsForConnectivity = false
+        // 每个 host 只留一条连接、禁用流水线：车机那侧的 HTTP 服务是极简实现，
+        // 多条连接或连接复用都会让它把其中一条悄悄关掉，
+        // URLSession 报的就是 -1005「网络连接已中断」。
+        cfg.httpMaximumConnectionsPerHost = 1
+        cfg.httpShouldUsePipelining = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         session = URLSession(configuration: cfg)
     }
 
@@ -251,30 +306,77 @@ final class DLNAController {
             "<u:\(action) xmlns:u=\"\(service)\">\(params)</u:\(action)>" +
             "</s:Body></s:Envelope>"
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        req.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPACTION")
-        req.setValue("Close", forHTTPHeaderField: "Connection")
-        req.httpBody = body.data(using: .utf8)
+        // 串行化 + 瞬时错误重试
+        await gate.acquire()
+        defer { gate.release() }
 
-        let (data, resp) = try await withCheckedThrowingContinuation {
+        var attempt = 0
+        while true {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
+            req.setValue("\"\(service)#\(action)\"", forHTTPHeaderField: "SOAPACTION")
+            // keep-alive 而不是 Close：车机的单连接服务对反复建连更敏感，
+            // 但每条连接只用一次也会让它进入一个"连接已断但会话还在"的状态。
+            req.setValue("keep-alive", forHTTPHeaderField: "Connection")
+            req.httpBody = body.data(using: .utf8)
+
+            do {
+                let (data, resp) = try await send(req)
+                let text = String(data: data, encoding: .utf8) ?? ""
+                guard let http = resp as? HTTPURLResponse else {
+                    throw DLError.soapFailed(text)
+                }
+                if http.statusCode == 500 || text.contains("<UPnPError") {
+                    let code = DLNAController.tagValue(text, "errorCode").flatMap { Int($0) } ?? -1
+                    let desc = DLNAController.tagValue(text, "errorDescription") ?? ""
+                    throw DLError.soapFault(code, desc.isEmpty ? text : desc)
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    throw DLError.soapFailed(text)
+                }
+                return text
+            } catch let e as URLError where Self.isTransient(e.code) && attempt < 2 {
+                // -1005 连接中断 / -1001 超时 / -1009 无网络：车机把我们这条连接掐了。
+                // 换一条新连接重试——实测这类错误下一次就来。
+                attempt += 1
+                soapFailures += 1
+                lastSoapNote = "\(action) 传输层 \(e.code.rawValue) 重试 \(attempt)"
+                try? await Task.sleep(nanoseconds: UInt64(300_000_000 * attempt))
+                continue
+            } catch {
+                soapFailures += 1
+                lastSoapNote = "\(action) 失败：\(error)"
+                throw error
+            }
+        }
+    }
+
+    /// URLSession 包装成 async，并且每类错误都带上原始码
+    private func send(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        try await withCheckedThrowingContinuation {
             (cont: CheckedContinuation<(Data, URLResponse), Error>) in
             session.dataTask(with: req) { data, resp, err in
                 if let err = err { cont.resume(throwing: err) }
                 else if let data = data, let resp = resp { cont.resume(returning: (data, resp)) }
-                else { cont.resume(throwing: DLError.noRenderer) }
+                else {
+                    cont.resume(throwing: URLError(
+                        .cannotParseResponse,
+                        userInfo: [NSLocalizedDescriptionKey: "空响应"]))
+                }
             }.resume()
         }
-        let text = String(data: data, encoding: .utf8) ?? ""
-        guard let http = resp as? HTTPURLResponse else { throw DLError.soapFailed(text) }
-        if http.statusCode == 500 || text.contains("<UPnPError") {
-            let code = DLNAController.tagValue(text, "errorCode").flatMap { Int($0) } ?? -1
-            let desc = DLNAController.tagValue(text, "errorDescription") ?? ""
-            throw DLError.soapFault(code, desc.isEmpty ? text : desc)
+    }
+
+    /// 传输层瞬时错误：重连有意义的
+    private static func isTransient(_ code: URLError.Code) -> Bool {
+        switch code {
+        case .networkConnectionLost, .timedOut, .notConnectedToInternet,
+             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
         }
-        guard (200..<300).contains(http.statusCode) else { throw DLError.soapFailed(text) }
-        return text
     }
 
     private static func tagValue(_ xml: String, _ tag: String) -> String? {

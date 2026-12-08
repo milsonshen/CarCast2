@@ -23,7 +23,9 @@ final class FMP4Muxer {
     var onInit: ((Data) -> Void)?
 
     private let trackID: UInt32 = 1
-    private let timescale: UInt32 = 90_000
+    /// 媒体时间刻度。buildInit 是静态构造器，所以这里必须是静态常量，
+    /// 否则静态方法里引用会报 "instance member cannot be used on type"。
+    private static let timescale: UInt32 = 90_000
     private var baseDecodeTime: UInt64 = 0
     private var lastPts: Double = -1
     private var sps: [UInt8]?
@@ -70,7 +72,7 @@ final class FMP4Muxer {
         // sample duration（90kHz）
         var dur: UInt32 = 3000                     // 默认 30fps
         if lastPts >= 0, seconds > lastPts {
-            let d = (seconds - lastPts) * Double(timescale)
+            let d = (seconds - lastPts) * Double(FMP4Muxer.timescale)
             // 屏幕捕获是变帧率的：夹在 10fps~2fps 之间，避免一帧几百毫秒把时间轴拉飞
             dur = UInt32(max(4500, min(d, 45000)))
         }
@@ -205,7 +207,7 @@ final class FMP4Muxer {
 
         // mdhd（v0）
         var mdhd: [UInt8] = be32(0) + be32(0)
-        mdhd += be32(timescale)
+        mdhd += be32(FMP4Muxer.timescale)
         mdhd += be32(0)                             // duration 0（直播）
         mdhd += [0x55, 0xC4]                        // language 'und'
         mdhd += [0, 0]

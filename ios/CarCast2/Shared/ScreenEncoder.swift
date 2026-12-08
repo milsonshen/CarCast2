@@ -168,10 +168,10 @@ final class ScreenEncoder {
 
     /// 把源帧等比缩放到 contentWidth×contentHeight，居中贴到 1280×720 黑底画布上
     private func composite(_ src: CVPixelBuffer) -> CVPixelBuffer? {
-        guard let canvas = buffer(from: canvasPoolRef(), width: width, height: height) else {
+        guard let canvas = buffer(from: canvasPoolRef, width: width, height: height) else {
             return nil
         }
-        guard let content = buffer(from: contentPoolRef(),
+        guard let content = buffer(from: contentPoolRef,
                                    width: contentWidth, height: contentHeight) else {
             return nil
         }

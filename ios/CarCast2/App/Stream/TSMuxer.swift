@@ -1,33 +1,44 @@
 import Foundation
 
-/// Annex-B H.264 + 静音 AAC → MPEG-TS 封装器。
+/// Annex-B H.264 → MPEG-TS 封装器（单路视频）。
 ///
-/// 结构：PAT(0x0000) / PMT(0x1000) / Video(0x1001, H.264) / Audio(0x1002, AAC-ADTS)
-/// 关键点：
-///  - 视频 PES_packet_length 写 0，避免大帧 16 位溢出被车机丢弃
-///  - 分片容量按 adaptation field 实际占用重算，绝不越界或补错字节
-///  - 首个访问单元与每个关键帧都重发 PAT/PMT，车机中途接入也能起播
-///  - 每个访问单元带 PCR，且补一路 48kHz 静音 AAC —— 很多车机 Sink 没有音轨就不播
+/// 结构：PAT(0x0000) / PMT(0x1000) / Video(0x1001, H.264)
+///
+/// 三个必须踩准的点，任何一条错车机都只会报“播放失败”：
+///  1. **PSI 节必须以 pointer_field 开头**。PAT/PMT 的 TS 负载第一个字节是 pointer_field=0x00，
+///     不是 table_id。少这一个字节，车机把 0xB0（section_length 高位）当 table_id，
+///     解析失败 → 拿不到节目表 → 根本找不到视频流。
+///  2. **SPS/PPS 必须内联在码流里**（由 ScreenEncoder 在每个 IDR 前插入），
+///     裸 TS 没有 moov，参数集只能从码流来。
+///  3. **PTS 走真实时钟**，不能按帧序号 × 1/fps 推算，屏幕捕获是变帧率的。
+///
+/// 另外刻意不发音频：手工拼的静音 AAC 帧一旦不被解码器接受，整条流会被判无效，
+/// 而屏幕投影本身也不需要音轨。
 final class TSMuxer {
     private let patPID: UInt16 = 0x0000
     private let pmtPID: UInt16 = 0x1000
     private let videoPID: UInt16 = 0x1001
-    private let audioPID: UInt16 = 0x1002
     private let ptsHz: Int64 = 90_000
+    private let fps: Int
+
+    /// 是否携带静音音轨。默认关闭：见类注释第 3 条。
+    private let includeAudio = false
+    private let audioPID: UInt16 = 0x1002
     private let audioRate: Int64 = 48_000
     private let samplesPerFrame: Int64 = 1024
-    private let fps: Int
+    private var audioSamples: Int64 = 0
 
     private var cc: [UInt16: UInt8] = [:]
     private var videoIndex: Int64 = 0
-    private var audioSamples: Int64 = 0
     private let pat: [UInt8]
     private let pmt: [UInt8]
     private var needTables = true
+    /// 时间轴起点（秒）
+    private var clockStart: Double = -1
+    /// 上一帧 PTS（90kHz），保证严格单调
+    private var lastVideoPts: Int64 = -1
 
-    /// AAC-LC 48kHz 立体声的一帧静音原始数据（6 字节）
     private static let silentAACPayload: [UInt8] = [0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C]
-    /// 对应 ADTS 头：AAC-LC / 48kHz / 双声道 / frame_length = 7 + 6 = 13
     private static let silentADTSHeader: [UInt8] = [0xFF, 0xF1, 0x4C, 0x80, 0x01, 0xBF, 0xFC]
 
     init(fps: Int = 30) {
@@ -37,7 +48,8 @@ final class TSMuxer {
         cc[videoPID] = 0
         cc[audioPID] = 0
         pat = TSMuxer.makePAT(programMapPID: pmtPID)
-        pmt = TSMuxer.makePMT(videoPID: videoPID, audioPID: audioPID)
+        pmt = TSMuxer.makePMT(videoPID: videoPID,
+                              audioPID: includeAudio ? audioPID : nil)
     }
 
     // MARK: - 表
@@ -71,19 +83,21 @@ final class TSMuxer {
         return sec
     }
 
-    private static func makePMT(videoPID: UInt16, audioPID: UInt16) -> [UInt8] {
+    private static func makePMT(videoPID: UInt16, audioPID: UInt16?) -> [UInt8] {
         var payload: [UInt8] = [0x00, 0x01, 0xC1, 0x00, 0x00]
         // PCR_PID = 视频 PID
         payload += [UInt8(0xE0 | UInt8((videoPID >> 8) & 0x1F)), UInt8(videoPID & 0xFF)]
         payload += [0xF0, 0x00]                              // program_info_length = 0
-        payload += [0x1B,                                     // H.264
+        payload += [0x1B,                                     // stream_type: H.264
                     UInt8(0xE0 | UInt8((videoPID >> 8) & 0x1F)),
                     UInt8(videoPID & 0xFF),
                     0xF0, 0x00]
-        payload += [0x0F,                                     // AAC ADTS
-                    UInt8(0xE0 | UInt8((audioPID >> 8) & 0x1F)),
-                    UInt8(audioPID & 0xFF),
-                    0xF0, 0x00]
+        if let a = audioPID {
+            payload += [0x0F,                                 // stream_type: AAC ADTS
+                        UInt8(0xE0 | UInt8((a >> 8) & 0x1F)),
+                        UInt8(a & 0xFF),
+                        0xF0, 0x00]
+        }
         let secLen = payload.count + 4
         var sec: [UInt8] = [0x02, UInt8(0xB0 | UInt8((secLen >> 8) & 0x0F)), UInt8(secLen & 0xFF)]
         sec += payload
@@ -202,36 +216,59 @@ final class TSMuxer {
         return out
     }
 
+    /// PSI 节：必须前置 pointer_field=0x00
+    private func emitPSI(_ section: [UInt8], pid: UInt16) -> [UInt8] {
+        emit(payload: [0x00] + section, pid: pid, pcr: nil, randomAccess: false)
+    }
+
     // MARK: - 对外接口
 
-    /// 输入一个 Annex-B 访问单元，输出一段 TS（视频 + 对应的静音音频）
-    func feed(_ au: Data, keyframe: Bool) -> Data {
+    /// 输入一个 Annex-B 访问单元，输出一段 TS
+    ///
+    /// - Parameter hostSeconds: 该帧在广播内的实际时间（秒）。屏幕捕获是变帧率的，
+    ///   按帧数 × (1/fps) 推 PTS 会让时间轴和真实时长脱节，车机解得慢时越拖越远，
+    ///   最终表现为缓冲异常、音画错位，直至解码器放弃。
+    func feed(_ au: Data, keyframe: Bool, hostSeconds: Double = -1) -> Data {
         guard !au.isEmpty else { return Data() }
 
         var out: [UInt8] = []
 
         if needTables || keyframe {
-            out += emit(payload: pat, pid: patPID, pcr: nil, randomAccess: false)
-            out += emit(payload: pmt, pid: pmtPID, pcr: nil, randomAccess: false)
+            out += emitPSI(pat, pid: patPID)
+            out += emitPSI(pmt, pid: pmtPID)
             needTables = false
         }
 
-        // ---- 先补音频，覆盖到当前视频帧的起点 ----
-        let videoPts = videoIndex * ptsHz / Int64(fps)
+        // ---- 视频时间戳 ----
+        var videoPts: Int64
+        if hostSeconds >= 0 {
+            if clockStart < 0 { clockStart = hostSeconds }
+            videoPts = Int64((hostSeconds - clockStart) * Double(ptsHz))
+        } else {
+            videoPts = videoIndex * ptsHz / Int64(fps)
+        }
         videoIndex += 1
 
-        while audioSamples * ptsHz / audioRate <= videoPts {
-            let apts = audioSamples * ptsHz / audioRate
-            var adts = TSMuxer.silentADTSHeader
-            adts += TSMuxer.silentAACPayload
-            var pes: [UInt8] = [0x00, 0x00, 0x01, 0xC0,
-                                UInt8(((adts.count + 8) >> 8) & 0xFF),
-                                UInt8((adts.count + 8) & 0xFF),
-                                0x80, 0x80, 0x05]
-            pes += TSMuxer.encodePTS(apts, prefix: 0x02)
-            pes += adts
-            out += emit(payload: pes, pid: audioPID, pcr: nil, randomAccess: false)
-            audioSamples += samplesPerFrame
+        // 严格单调：屏幕静止时 ReplayKit 会重复送同一时间戳，钳一下避免违反 PTS 单调
+        if lastVideoPts >= 0 && videoPts <= lastVideoPts {
+            videoPts = lastVideoPts + 1
+        }
+        lastVideoPts = videoPts
+
+        if includeAudio {
+            while audioSamples * ptsHz / audioRate <= videoPts {
+                let apts = audioSamples * ptsHz / audioRate
+                var adts = TSMuxer.silentADTSHeader
+                adts += TSMuxer.silentAACPayload
+                var pes: [UInt8] = [0x00, 0x00, 0x01, 0xC0,
+                                    UInt8(((adts.count + 8) >> 8) & 0xFF),
+                                    UInt8((adts.count + 8) & 0xFF),
+                                    0x80, 0x80, 0x05]
+                pes += TSMuxer.encodePTS(apts, prefix: 0x02)
+                pes += adts
+                out += emit(payload: pes, pid: audioPID, pcr: nil, randomAccess: false)
+                audioSamples += samplesPerFrame
+            }
         }
 
         // ---- 视频 ----

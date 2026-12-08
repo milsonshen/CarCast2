@@ -18,11 +18,13 @@ final class StreamEngine: ObservableObject {
     @Published var broadcasting = false
     @Published var manualIP = ""
     @Published var fps: Double = 0
-    @Published var mode = "TS"
+    @Published var mode = "SEG"
     @Published var frames: Int64 = 0
 
     private let muxer = TSMuxer(fps: 30)
-    private let segmenter = HLSSegmenter(fps: 30)
+    private let fmp4 = FMP4Muxer()
+    private let segmenter = HLSSegmenter(maxSegments: 8)
+    private let recorder = SegmentRecorder()
     private let streamServer = LiveStreamServer(port: 8080)
     private let frameServer = FrameLinkServer()
     private let dlna = DLNAController()
@@ -35,13 +37,65 @@ final class StreamEngine: ObservableObject {
     private var frameTotal: Int64 = 0
     private var hlsURL = ""
     private var liveURL = ""
+    private var mp4URL = ""
     private var sampleURL = ""
+    private var segmentBaseURL = ""
+
+    // MARK: - 分段轮播状态
+    //
+    // 车机是文件式播放器：给它一段完整 MP4 它能放，放完就停。
+    // 所以整条链路是"一段接一段地推"：段 N 就绪 → 推 URI → 车机拉完 → 推段 N+1。
+    // 这中间只有一次 SetAVTransportURI 的空档（约 0.3~1s），比整条流不能播好得多。
+    private var baseURL = ""
+    /// 当前正在让车机播的段号
+    private var currentSegment = -1
+    /// 已经推给车机的最高段号（避免重复推同一段）
+    private var pushedSegment = -1
+    /// 已就绪但还没推出去的最新段
+    private var pendingSegment = -1
+    /// 已经用 SetNextAVTransportURI 排进队列、还没确认播放的段
+    private var nextQueued = -1
+    /// 本次段开始播放的时刻，用来判断什么时候该排下一段
+    private var segPlayStart: CFAbsoluteTime = 0
+    /// 段推送的串行锁，防止两段同时 SetAVTransportURI
+    private var segmentCastBusy = false
+    /// 每段时长（由录制器回填，用来定时提前切下一段）
+    private var lastSegmentDuration: Double = 5.0
+    private var segmentTimer: Timer?
 
     /// 30fps 是上限：扩展已经节流过，这里只补一次关键帧节拍
     private var keyframeTick = 0
 
+    /// 暂存的投送目标：等分片攒够再真正发 SetAVTransportURI。
+    ///
+    /// 之前是「发现车机 → 立刻推 URI」，但点“启动”时屏幕广播往往还没开始录
+    /// —— 车机拿到 /live.ts 时流里一个字节都没有，它打开、等、超时，
+    /// 直接报「播放失败 / 视频文件播放出错」。等广播起来数据再流过去时，
+    /// 车机那边早已把这个 URI 判死了，不会再重试。
+    /// 现在改成：先记下目标，等真正有 2 个完整分片再推 URI。
+    private var pendingRenderer: DLNAController.Renderer?
+    private var pendingRemaining: [String] = []
+    /// 已经成功推过 URI 并进入播放态
+    private var casted = false
+
     init() {
         streamServer.segmenter = segmenter
+        streamServer.fmp4 = fmp4
+        streamServer.recorder = recorder
+        fmp4.onFragment = { [weak self] frag in
+            self?.streamServer.pushMP4(frag)
+        }
+        fmp4.onInit = { [weak self] _ in
+            // init 一变（新 IDR 重新出参数集），已在拉 MP4 的车机需要重连才能拿到新 moov，
+            // 这里只记录，不主动踢——避免画面正常时把车机踢掉
+            self?.streamServer.note("info fMP4 init segment 已生成 \(self?.fmp4.initSegment?.count ?? 0)B")
+        }
+        recorder.onSegment = { [weak self] index, data, duration in
+            guard let self = self else { return }
+            self.streamServer.note(
+                String(format: "段 #%d 就绪 %.2fs %.1fKB", index, duration, Double(data.count) / 1024))
+            self.onSegmentReady(index: index, duration: duration)
+        }
     }
 
     private func ui(_ block: @escaping () -> Void) {
@@ -57,10 +111,13 @@ final class StreamEngine: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
 
         let ip = UDPDiscovery.preferredIPv4()
+        baseURL = "http://\(ip):8080"
         liveURL = "http://\(ip):8080/live.ts"
         hlsURL = "http://\(ip):8080/live.m3u8"
+        mp4URL = "http://\(ip):8080/live.mp4"
         sampleURL = "http://\(ip):8080/sample.mp4"
-        ui { self.detail = "推流地址 \(self.liveURL)" }
+        segmentBaseURL = "http://\(ip):8080/seg"
+        ui { self.detail = "推流地址 \(self.segmentBaseURL)0.mp4" }
 
         // 测试片：让车机先能播一段普通 MP4，把“链路”和“直播流格式”两个变量拆开
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -70,11 +127,14 @@ final class StreamEngine: ObservableObject {
             }
         }
 
-        frameServer.onFrame = { [weak self] annexB, isKey in
+        frameServer.onFrame = { [weak self] annexB, isKey, seconds in
             guard let self = self else { return }
-            let ts = self.muxer.feed(annexB, keyframe: isKey)
-            self.segmenter.push(ts, keyframe: isKey)
+            let ts = self.muxer.feed(annexB, keyframe: isKey, hostSeconds: seconds)
+            self.segmenter.push(ts, keyframe: isKey, seconds: seconds)
             self.streamServer.push(ts)
+            self.fmp4.feed(annexB, keyframe: isKey, seconds: seconds)
+            // 主力：切段录完整 MP4，段就绪时由 onSegment 推给车机
+            self.recorder.feed(annexB, keyframe: isKey, seconds: seconds)
 
             if isKey { self.keyframeTick = 0 }
             self.frameTotal += 1
@@ -90,6 +150,9 @@ final class StreamEngine: ObservableObject {
                     self.frames = total
                 }
             }
+
+            // 这条路现在由 recorder.onSegment → onSegmentReady 驱动，
+            // 不再在收帧回调里直接推 URI：必须等一整段成品才推。
         }
 
         frameServer.onClientCount = { [weak self] n in
@@ -131,11 +194,22 @@ final class StreamEngine: ObservableObject {
     func stop() {
         running = false
         transportWatch?.invalidate(); transportWatch = nil
+        segmentTimer?.invalidate(); segmentTimer = nil
         ticker?.invalidate(); ticker = nil
         frameServer.stop()
         streamServer.stop()
         discovery.stop()
         segmenter.reset()
+        fmp4.reset()
+        recorder.flush()
+        recorder.reset()
+        pendingRenderer = nil
+        pendingRemaining = []
+        casted = false
+        currentSegment = -1
+        pushedSegment = -1
+        pendingSegment = -1
+        nextQueued = -1
         Task { await dlna.stopCast() }
         UIApplication.shared.isIdleTimerDisabled = false
         ui {
@@ -148,16 +222,16 @@ final class StreamEngine: ObservableObject {
         }
     }
 
-    /// 每秒打一次节拍：若这秒完全没有关键帧，主动提示重连（广播流无法反向请求 IDR，
-    /// 只能靠车机侧重连 / 重推 URI 来重新对齐）
+    /// 每秒打一次节拍：分段模式靠关键帧活着，长时间没有 IDR 说明广播卡住了。
+    /// 广播流无法反向请求 IDR，只能靠重推 URI 让车机重新对齐。
     private func startKeyframeTicker() {
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self, self.running else { return }
             self.keyframeTick += 1
-            if self.keyframeTick == 6, self.broadcasting {
-                // 6 秒没关键帧，说明广播可能卡住了
-                self.ui { self.status = "画面停滞，尝试重新推流" }
-                Task { await self.recast() }
+            if self.keyframeTick == 5, self.casted {
+                // 5 秒没关键帧：不重推（重推也拿不到新 IDR），只提示
+                self.ui { self.status = "画面停滞：广播可能已断开" }
+                self.ui { self.detail = "上滑控制中心，在录屏控件里重新开始广播" }
             }
         }
         RunLoop.main.add(t, forMode: .common)
@@ -391,6 +465,24 @@ final class StreamEngine: ObservableObject {
             lines.append("说明车机不在同一网段，请填车机的实际 IP。")
         }
 
+        // 车机到底来没来拉流，以及拉了多少字节才断——这是分清"SOAP 没被接受"
+        // 和"码流解不了"的唯一证据
+        lines.append("—— 车机请求流水")
+        let reqLog = streamServer.requestLog
+        if reqLog.isEmpty {
+            lines.append("(空) 车机没有向本机 8080 发起任何请求")
+            lines.append("→ 问题在 SetAVTransportURI：车机没接受这个 URI，")
+            lines.append("  或它拉流的地址不是 \(myIP)")
+        } else {
+            lines.append(contentsOf: reqLog)
+            lines.append("→ 看到 /live.mp4 且字节数在涨 = 车机在吃 MP4 流；")
+            lines.append("→ 只看到 /live.m3u8 没看到 /segN.ts = 车机不认播放列表；")
+            lines.append("→ 看到请求但字节数很小就断 = 码流解不了（格式/Level/时间戳）。")
+        }
+        lines.append("——")
+        lines.append("分段录制: 已产出 \(recorder.produced) 段，可访问 \(recorder.readyCount) 段")
+        lines.append("fMP4 init: \(fmp4.initSegment?.count ?? 0)B   HLS 分片: \(segmenter.count)")
+
         let text = lines.joined(separator: "\n")
         ui {
             self.status = "诊断完成"
@@ -435,33 +527,155 @@ final class StreamEngine: ObservableObject {
                                 remaining: [String]) async {
         await dlna.probeSink()
 
-        do {
-            try await dlna.startCast(url: liveURL, mime: "video/mp2t", title: "iPhone")
-            ui {
-                self.mode = "TS"
-                self.status = "已投屏：\(renderer.friendlyName)"
-                self.detail = self.liveURL
-            }
-            startTransportWatch()
-            return
-        } catch {
-            ui { self.detail = "连续 TS 失败，改试 HLS…" }
-        }
+        // 关键：先记下目标，等真正有**完整的一段**再发 SetAVTransportURI。
+        //
+        // 之前是「发现车机 → 立刻推 URI」，但点"启动"时屏幕广播往往还没开始录，
+        // 车机拿到 URI 时服务端还没有任何段，它请求到 404 或空内容，
+        // 直接报「播放失败 / 视频文件播放出错」，之后再也不会重试。
+        // 现在改成：等录制器吐出第一段成品再推。
+        pendingRenderer = renderer
+        pendingRemaining = remaining
+        dlna.renderer = renderer
+        casted = false
+        currentSegment = -1
+        pushedSegment = -1
+        ui { self.connectedRenderer = renderer.friendlyName }
 
-        do {
-            try await dlna.startCast(url: hlsURL,
-                                     mime: "application/vnd.apple.mpegurl",
-                                     title: "iPhone")
+        if let first = recorder.latestIndex {
+            pushSegment(first)
+        } else {
             ui {
-                self.mode = "HLS"
-                self.status = "已投屏：\(renderer.friendlyName)"
-                self.detail = self.hlsURL
+                self.status = "已找到 \(renderer.friendlyName)"
+                self.detail = "等待屏幕广播开始（点“开始屏幕广播”，录满第一段就会自动投送）"
             }
-            startTransportWatch()
-        } catch {
-            failOver(remaining, reason: "TS 与 HLS 都失败：\(error)")
         }
     }
+
+    /// 录制器吐出一段成品时调用：把这段推给车机，并排好下一段
+    private func onSegmentReady(index: Int, duration: Double) {
+        guard running else { return }
+        lastSegmentDuration = max(0.5, duration)
+        guard pendingRenderer != nil || casted else { return }
+
+        // 第一段（或当前没在播）立刻推
+        if !casted || currentSegment < 0 {
+            pushSegment(index)
+            return
+        }
+        // 否则只记下最新段，等定时器在"快播完"时切过去
+        if index > pushedSegment {
+            pendingSegment = index
+        }
+    }
+
+    /// 把第 index 段推给车机
+    private func pushSegment(_ index: Int) {
+        guard let renderer = pendingRenderer ?? dlna.renderer else { return }
+        guard recorder.segment(index) != nil else { return }
+        // 上一次 SetAVTransportURI 还没回来：别丢这次请求，300ms 后重试
+        guard !segmentCastBusy else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self = self, self.running else { return }
+                self.pushSegment(index)
+            }
+            return
+        }
+        guard let data = recorder.segment(index) else { return }
+        segmentCastBusy = true
+        let url = "\(segmentBaseURL)\(index).mp4"
+        Task { [weak self] in
+            guard let self = self else { return }
+            defer { self.segmentCastBusy = false }
+            do {
+                try await self.dlna.startCast(url: url, mime: "video/mp4",
+                                              title: "iPhone 第\(index)段")
+                self.pendingRenderer = nil
+                self.casted = true
+                self.keyframeTick = 0
+                self.currentSegment = index
+                self.pushedSegment = max(self.pushedSegment, index)
+                self.pendingSegment = -1
+                self.nextQueued = -1
+                self.segPlayStart = CFAbsoluteTimeGetCurrent()
+                self.ui {
+                    self.mode = "SEG"
+                    self.status = "投屏中：\(renderer.friendlyName)"
+                    self.detail = "\(url)  \(data.count / 1024)KB / \(String(format: "%.1f", self.lastSegmentDuration))s"
+                }
+                if self.transportWatch == nil { self.startTransportWatch() }
+                self.scheduleNextSegment(after: self.lastSegmentDuration)
+            } catch {
+                self.ui {
+                    self.status = "推送第\(index)段失败"
+                    self.detail = "\(error)"
+                }
+            }
+        }
+    }
+
+    /// 按本段时长排一次切换。
+    ///
+    /// 优先用 DLNA 的 SetNextAVTransportURI 把下一段**预先挂进播放队列**：
+    /// 车机放完当前段自己切过去，中间没有空档。车机不支持这个 action 时
+    /// 退回"快播完时重推"的老办法。
+    private func scheduleNextSegment(after seconds: Double) {
+        segmentTimer?.invalidate()
+        // 提前 0.4 秒排，给 SOAP 一个来回的时间
+        let delay = max(1.0, seconds - 0.4)
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self, self.running else { return }
+            Task { await self.queueOrAdvance() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        segmentTimer = t
+    }
+
+    /// 到点：先把下一段挂进队列；挂不上就直接重推
+    private func queueOrAdvance() async {
+        guard running, casted else { return }
+        guard let next = nextSegmentIndex() else {
+            // 新段还没好：晚点再试。车机会把当前段循环播完再停，画面不会立刻黑
+            scheduleNextSegment(after: 1.5)
+            return
+        }
+        let url = "\(segmentBaseURL)\(next).mp4"
+        do {
+            try await dlna.queueNext(url: url, mime: "video/mp4", title: "iPhone 第\(next)段")
+            // 排队成功：车机放完当前段会自己切过去。按段长继续排下一轮，
+            // 段号乐观前移——万一它没切，transportWatch 看到 STOPPED 会拉回来。
+            nextQueued = next
+            currentSegment = next
+            pushedSegment = max(pushedSegment, next)
+            pendingSegment = -1
+            segPlayStart = CFAbsoluteTimeGetCurrent()
+            if transportWatch == nil { startTransportWatch() }
+            scheduleNextSegment(after: lastSegmentDuration)
+        } catch {
+            // 不支持排队：直接强推
+            pushSegment(next)
+        }
+    }
+
+    /// 找一段还没播过的、且比当前新的段
+    private func nextSegmentIndex() -> Int? {
+        if pendingSegment > currentSegment, recorder.segment(pendingSegment) != nil {
+            return pendingSegment
+        }
+        guard let latest = recorder.latestIndex, latest > currentSegment else { return nil }
+        return latest
+    }
+
+    /// 切到下一段；如果还没有更新的段，就重复播当前段（车机画面不会黑）
+    private func advanceSegment() {
+        guard running, casted else { return }
+        if let next = nextSegmentIndex() {
+            pushSegment(next)
+        } else {
+            // 新段还没好：重推当前段，让它循环，等下一段就绪
+            scheduleNextSegment(after: lastSegmentDuration)
+        }
+    }
+
 
     private func failOver(_ remaining: [String], reason: String) {
         if let next = remaining.first {
@@ -478,25 +692,33 @@ final class StreamEngine: ObservableObject {
         }
     }
 
-    private func recast() async {
-        guard let r = dlna.renderer else { return }
-        let url = mode == "HLS" ? hlsURL : liveURL
-        let mime = mode == "HLS" ? "application/vnd.apple.mpegurl" : "video/mp2t"
-        try? await dlna.startCast(url: url, mime: mime, title: "iPhone")
-        keyframeTick = 0
-        _ = r
-    }
-
+    /// 车机停在 STOPPED 超过一个轮询间隔，说明它没自己切到下一段：把最新的推上去。
+    ///
+    /// 这套逻辑是分段模式的兜底：正常情况 SetNextAVTransportURI 会让车机自动续播，
+    /// 但很多车机不支持这个 action（返回 501），此时它放完一段就 STAYS 在 STOPPED。
+    /// 只要录制器还在出新段，就说明广播是活的，重推是有意义的。
     private func startTransportWatch() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.transportWatch?.invalidate()
-            let t = Timer(timeInterval: 8, repeats: true) { [weak self] timer in
+            var stoppedCount = 0
+            let t = Timer(timeInterval: 3, repeats: true) { [weak self] timer in
                 guard let self = self, self.running else { timer.invalidate(); return }
                 Task {
                     guard let state = await self.dlna.transportState() else { return }
                     if state == "STOPPED" || state == "NO_MEDIA_PRESENT" {
-                        await self.recast()
+                        stoppedCount += 1
+                        // 连续两次判停（约 6 秒）才重推，避免刚切段时的瞬时状态触发抖动
+                        if stoppedCount >= 2, self.recorder.readyCount >= 1 {
+                            stoppedCount = 0
+                            if let next = self.nextSegmentIndex() {
+                                self.pushSegment(next)
+                            } else if let latest = self.recorder.latestIndex {
+                                self.pushSegment(latest)
+                            }
+                        }
+                    } else {
+                        stoppedCount = 0
                     }
                 }
             }

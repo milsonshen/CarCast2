@@ -196,6 +196,38 @@ final class DLNAController {
         _ = try? await soap(url: ctl, service: r.serviceType, action: "Stop", args: ["InstanceID": "0"])
     }
 
+    /// 把下一段排进播放队列（DLNA 的无缝衔接机制）。
+    ///
+    /// 车机是文件式播放器：一段播完它就是 STOPPED，画面会停。标准 DLNA 给了
+    /// `SetNextAVTransportURI` —— 先把下一段挂上去，当前段放完车机自己切过去，
+    /// 中间没有一次 SetAVTransportURI 的空档。比"定时重推"顺得多。
+    ///
+    /// 不支持这个 action 的机器会返回 401/501，由调用方退回定时重推。
+    func queueNext(url streamURL: String, mime: String = "video/mp4",
+                   title: String = "CarCast") async throws {
+        guard let r = renderer, let ctl = URL(string: r.controlURL) else { throw DLError.noRenderer }
+        let meta = DLNAController.didl(title: title, url: streamURL, mime: mime)
+        do {
+            _ = try await soap(url: ctl, service: r.serviceType, action: "SetNextAVTransportURI",
+                               args: ["InstanceID": "0", "NextURI": streamURL,
+                                      "NextURIMetaData": meta])
+        } catch {
+            lastError = "SetNextAVTransportURI -> \(error)"
+            _ = try await soap(url: ctl, service: r.serviceType, action: "SetNextAVTransportURI",
+                               args: ["InstanceID": "0", "NextURI": streamURL,
+                                      "NextURIMetaData": ""])
+        }
+    }
+
+    /// 当前正在播的 URI。用来判断车机到底播到第几段了——不能靠猜。
+    func currentTrackURI() async -> String? {
+        guard let r = renderer, let ctl = URL(string: r.controlURL) else { return nil }
+        guard let xml = try? await soap(url: ctl, service: r.serviceType,
+                                       action: "GetPositionInfo", args: ["InstanceID": "0"]) else { return nil }
+        return DLNAController.tagValue(xml, "TrackURI")
+            ?? DLNAController.tagValue(xml, "AbsTime")
+    }
+
     /// 部分车机播到一半会自己停，用这个探活
     func transportState() async -> String? {
         guard let r = renderer, let ctl = URL(string: r.controlURL) else { return nil }

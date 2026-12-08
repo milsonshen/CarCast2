@@ -7,11 +7,15 @@ import Network
 /// 所以扩展只负责 ReplayKit → VideoToolbox 编码，把 Annex-B 帧通过 loopback TCP
 /// 甩给主 App，由主 App 做 TS 封装、HTTP 分发和 SSDP/SOAP。
 ///
-/// 帧格式：`[4B 大端长度][1B flags][Annex-B payload]`，flags bit0 = keyframe。
+/// 帧格式：`[4B 大端长度][1B flags][4B 大端毫秒时间戳][Annex-B payload]`，
+/// flags bit0 = keyframe，时间戳是广播开始后的毫秒数（真实时钟，不是帧序号）。
 
 enum FrameFlags {
     static let keyframe: UInt8 = 0x01
 }
+
+/// 头长度：4B 长度 + 1B flags + 4B 毫秒
+let kFrameHeaderSize = 9
 
 // MARK: - 主 App 侧：监听扩展连进来
 
@@ -23,8 +27,8 @@ final class FrameLinkServer {
     private let lock = NSLock()
     private var conns: [ObjectIdentifier: NWConnection] = [:]
 
-    /// 收到一帧（在后台队列回调）
-    var onFrame: ((Data, Bool) -> Void)?
+    /// 收到一帧（在后台队列回调）：Annex-B 数据、是否关键帧、广播内时间戳（秒）
+    var onFrame: ((Data, Bool, Double) -> Void)?
     /// 扩展连上/断开
     var onClientCount: ((Int) -> Void)?
 
@@ -92,17 +96,22 @@ final class FrameLinkServer {
             if let d = data { acc.append(d) }
 
             // 尽量把缓冲里所有完整帧都取出来
-            while acc.count >= 5 {
+            while acc.count >= kFrameHeaderSize {
                 let len = Int(acc[acc.startIndex]) << 24
                     | Int(acc[acc.startIndex + 1]) << 16
                     | Int(acc[acc.startIndex + 2]) << 8
                     | Int(acc[acc.startIndex + 3])
                 guard len > 0, len < 4 * 1024 * 1024 else { self.drop(conn); return }
-                guard acc.count >= 5 + len else { break }
+                guard acc.count >= kFrameHeaderSize + len else { break }
                 let flags = acc[acc.startIndex + 4]
-                let payload = acc.subdata(in: (acc.startIndex + 5)..<(acc.startIndex + 5 + len))
-                acc.removeSubrange(acc.startIndex..<(acc.startIndex + 5 + len))
-                self.onFrame?(payload, (flags & FrameFlags.keyframe) != 0)
+                let ms = Int(acc[acc.startIndex + 5]) << 24
+                    | Int(acc[acc.startIndex + 6]) << 16
+                    | Int(acc[acc.startIndex + 7]) << 8
+                    | Int(acc[acc.startIndex + 8])
+                let payload = acc.subdata(in: (acc.startIndex + kFrameHeaderSize)
+                                          ..<(acc.startIndex + kFrameHeaderSize + len))
+                acc.removeSubrange(acc.startIndex..<(acc.startIndex + kFrameHeaderSize + len))
+                self.onFrame?(payload, (flags & FrameFlags.keyframe) != 0, Double(ms) / 1000.0)
             }
 
             if isDone || error != nil { self.drop(conn); return }
@@ -149,11 +158,13 @@ final class FrameLinkClient {
     }
 
     /// 关键帧优先保留：积压超限时先丢非关键帧
-    func send(_ annexB: Data, keyframe: Bool) {
-        var packet = Data(capacity: annexB.count + 5)
+    func send(_ annexB: Data, keyframe: Bool, seconds: Double = -1) {
+        var packet = Data(capacity: annexB.count + kFrameHeaderSize)
         var len = UInt32(annexB.count).bigEndian
         withUnsafeBytes(of: &len) { packet.append(contentsOf: $0) }
         packet.append(keyframe ? FrameFlags.keyframe : 0)
+        var ms = UInt32(max(0, seconds * 1000).rounded()).bigEndian
+        withUnsafeBytes(of: &ms) { packet.append(contentsOf: $0) }
         packet.append(annexB)
 
         lock.lock()

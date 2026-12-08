@@ -108,9 +108,13 @@ final class FrameLinkServer {
                     | Int(acc[acc.startIndex + 6]) << 16
                     | Int(acc[acc.startIndex + 7]) << 8
                     | Int(acc[acc.startIndex + 8])
-                let payload = acc.subdata(in: (acc.startIndex + kFrameHeaderSize)
-                                          ..<(acc.startIndex + kFrameHeaderSize + len))
-                acc.removeSubrange(acc.startIndex..<(acc.startIndex + kFrameHeaderSize + len))
+                // 范围表达式不要跨行折 `..<`：Swift 在行首的 `..<` 之后会
+                // 认为参数列表已经结束，直接报 "expected ',' separator"。
+                // 先算出偏移再取子区间，一行写完。
+                let bodyStart = acc.startIndex + kFrameHeaderSize
+                let bodyEnd = bodyStart + len
+                let payload = acc.subdata(in: bodyStart..<bodyEnd)
+                acc.removeSubrange(acc.startIndex..<bodyEnd)
                 self.onFrame?(payload, (flags & FrameFlags.keyframe) != 0, Double(ms) / 1000.0)
             }
 

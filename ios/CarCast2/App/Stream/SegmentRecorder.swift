@@ -140,7 +140,8 @@ final class SegmentRecorder {
     /// 最近一次被拦下的原因，UI 直接显示
     var lastRejectReason: String? {
         lock.lock(); defer { lock.unlock() }
-        return rejects.values.last
+        guard let k = rejects.keys.max() else { return nil }
+        return rejects[k]
     }
 
     /// 诊断用：已就绪段的清单（段号、字节、实录时长）

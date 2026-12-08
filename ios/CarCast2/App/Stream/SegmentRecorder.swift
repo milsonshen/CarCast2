@@ -67,6 +67,13 @@ final class SegmentRecorder {
     /// 自检拦截是否开启。关掉只用于对照实验。
     var verifyBeforePublish = true
 
+    /// 是否把每段用“测试片那条编码路径”重写后再发布。
+    ///
+    /// 打开的原因见 SegmentMovieBuilder：直通封装的段本机能解、车机拒播，
+    /// 而 /sample.mp4 能播。重写一遍 = 让推出去的每个字节都由同一套 writer 产出。
+    /// 关掉只用于对照实验（对比两种文件车机各是什么反应）。
+    var rewrapForPlayer = true
+
     init(segmentSeconds: Double = 5.0,
          maxSeconds: Double = 12.0,
          keepSegments: Int = 12,
@@ -279,13 +286,32 @@ final class SegmentRecorder {
                 self.reject(n, "解不出来：\(problem)", reported)
                 return
             }
+            // 自检过了还不够：车机拒播的正是这种“本机解得开、它不认”的直通文件。
+            // 再用测试片那条编码路径重写一遍，让它和 /sample.mp4 结构同源。
+            var out = data
+            var seconds = reported
+            if self.rewrapForPlayer {
+                if let r = SegmentMovieBuilder.rewrap(data) {
+                    out = r.data
+                    seconds = r.seconds
+                    // 重写后的文件也要自己解一遍：换条路径可能带进新问题，
+                    // 而车机那边的反馈仍然只有“播放出错”一句话。
+                    if let problem = SegmentVerifier.problemSync(out) {
+                        print("[SegmentRecorder] 段 #\(n) 重写后解不出来：\(problem)")
+                        self.reject(n, "重写后解不出来：\(problem)", seconds)
+                        return
+                    }
+                } else {
+                    print("[SegmentRecorder] 段 #\(n) 重写失败，回退直通产物")
+                }
+            }
             if n < 3 {
                 print(String(format: "[SegmentRecorder] 段 #%d 自检通过 %dB %.2fs",
-                             n, data.count, reported))
+                             n, out.count, seconds))
             }
             // 发布时用**时间轴时长**而不是墙钟：换段节奏要跟车机真正播放的长度对齐，
             // 否则补帧截断过的段会让下一次切换提前，打断还在播的那段。
-            self.publish(n, data: data, duration: reported)
+            self.publish(n, data: out, duration: seconds)
         }
     }
 

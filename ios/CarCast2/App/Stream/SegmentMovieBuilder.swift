@@ -81,7 +81,9 @@ enum SegmentMovieBuilder {
             kCVPixelBufferWidthKey as String: width,
             kCVPixelBufferHeightKey as String: height,
         ])
-        output.alwaysCopiesSampleData = false
+        // 必须让 reader 拷一份：池子里的缓冲在下次 copyNextSampleBuffer 之后可能被复用，
+        // 而 adaptor 是异步消费的，不拷就会把后一帧的数据写进前一帧。
+        output.alwaysCopiesSampleData = true
         guard reader.canAdd(output) else { return nil }
         reader.add(output)
         guard reader.startReading() else {
@@ -138,7 +140,6 @@ enum SegmentMovieBuilder {
             if !adaptor.append(pb, withPresentationTime: pts) { break }
             written += 1
         }
-        output.markAsFinished()
         input.markAsFinished()
 
         let done = DispatchSemaphore(value: 0)

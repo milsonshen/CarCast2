@@ -87,6 +87,15 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .disabled(!engine.running)
 
+                // 把测试片冒充成本地第 900 段：走真实的 /seg900.mp4 路径和真实段标题，
+                // 但字节是车上确认能播的那份。一次点击就能把"文件坏"和
+                // "路径/时序被打断"这两种原因分开。
+                Button("伪装段") {
+                    Task { await engine.playFakeSegment() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!engine.running)
+
                 Spacer()
             }
         }

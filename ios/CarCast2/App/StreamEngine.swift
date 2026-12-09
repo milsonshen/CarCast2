@@ -83,6 +83,13 @@ final class StreamEngine: ObservableObject {
     private var segPlayStart: CFAbsoluteTime = 0
     /// 段推送的串行锁，防止两段同时 SetAVTransportURI
     private var segmentCastBusy = false
+    /// 单段定格：只推一次，不排下一段、不轮询传输状态。
+    ///
+    /// 分段轮播每一步都依赖"车机好好放完这一段"这个前提。这个前提一旦不成立，
+    /// 换段时序本身就会变成干扰项——车机还在开文件，我们就把 URI 换掉了，
+    /// 它报的是「播放失败」，而我们无从判断到底是文件坏还是被打断。
+    /// 所以排查时先用这个开关把时序固定住，一次只看一个文件。
+    private var singleShot = false
     /// 每段时长（由录制器回填，用来定时提前切下一段）
     private var lastSegmentDuration: Double = 5.0
     private var segmentTimer: Timer?
@@ -177,6 +184,9 @@ final class StreamEngine: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
+        // 每次启动都回到正常轮播：上一次若是伪装段测试，singleShot 还留着，
+        // 不清掉的话新一轮会把所有段都当成"不换段"，表现成一放完就停。
+        singleShot = false
         ui { self.status = "启动中…" }
         UIApplication.shared.isIdleTimerDisabled = true
         rebuildRecorder()
@@ -651,6 +661,66 @@ final class StreamEngine: ObservableObject {
         }
     }
 
+    /// 伪装段测试：把车机已确认能播的测试片，冒充成本地录制的第 900 段推过去。
+    ///
+    /// `/sample.mp4` 能播、`/segN.mp4` 报「视频文件播放出错」，而两者共用同一套
+    /// SOAP / DIDL / HTTP 发送代码。剩下的差异只有三样：URL 路径、DIDL 标题、
+    /// 文件字节。这个测试把第三样换成已知能播的那份，于是只剩两种可能，
+    /// 一次就能定死方向，不用再靠猜。
+    func playFakeSegment() async {
+        guard running else {
+            ui { self.status = "先点“启动”"; self.detail = "服务起来之后才能投送" }
+            return
+        }
+        guard let renderer = pendingRenderer ?? dlna.renderer else {
+            ui {
+                self.status = "还没找到车机"
+                self.detail = "先点“启动”，等设备列表里出现车机再点这个"
+            }
+            return
+        }
+        guard let url0 = streamServer.sampleFile,
+              let data = try? Data(contentsOf: url0), data.count > 1024 else {
+            ui { self.status = "测试片还没生成"; self.detail = "等两秒再点一次" }
+            return
+        }
+
+        // 固定时序：不换段、不轮询，只让车机安静地把这一个文件放完
+        singleShot = true
+        segmentTimer?.invalidate(); segmentTimer = nil
+        transportWatch?.invalidate(); transportWatch = nil
+        nextQueued = -1
+        pendingSegment = -1
+        // 900 是个不可能和真实段号撞上的编号
+        recorder.injectSegment(900, data, seconds: 6.0)
+
+        let url = "\(segmentBaseURL)900.mp4"
+        ui {
+            self.mode = "伪装段"
+            self.status = "正在用测试片冒充第 900 段…"
+            self.detail = "\(data.count / 1024)KB，走 \(url)"
+        }
+        do {
+            try await dlna.startCast(url: url, mime: "video/mp4", title: "iPhone 第900段")
+            casted = true
+            currentSegment = 900
+            pushedSegment = 900
+            segPlayStart = CFAbsoluteTimeGetCurrent()
+            ui {
+                self.status = "伪装段已投送，看车机反应"
+                self.detail = """
+                    这段的字节就是 /sample.mp4（你车上能播的那份），\
+                    但走的是 /seg900.mp4 这个真实段路径、真实段标题。
+
+                    · 车机能播 → URL/标题/时序都没问题，问题在段文件字节里
+                    · 车机仍报播放出错 → 问题在路径/标题/时序，不在文件
+                    """
+            }
+        } catch {
+            ui { self.status = "伪装段投送失败"; self.detail = "\(error)" }
+        }
+    }
+
     private func sortByLikelihood(_ locations: [String]) -> [String] {
         locations.sorted { a, b in
             score(URL(string: a)?.host ?? "") > score(URL(string: b)?.host ?? "")
@@ -716,6 +786,8 @@ final class StreamEngine: ObservableObject {
     private func onSegmentReady(index: Int, duration: Double) {
         guard running else { return }
         lastSegmentDuration = max(0.5, duration)
+        // 单段定格期间不接新段：抢着推只会把正在放的那段打断
+        guard !singleShot else { return }
         guard pendingRenderer != nil || casted else { return }
 
         // 第一段（或当前没在播）立刻推
@@ -765,8 +837,10 @@ final class StreamEngine: ObservableObject {
                     self.status = "投屏中：\(renderer.friendlyName)"
                     self.detail = "\(url)  \(data.count / 1024)KB / \(String(format: "%.1f", self.lastSegmentDuration))s"
                 }
-                if self.transportWatch == nil { self.startTransportWatch() }
-                self.scheduleNextSegment(after: self.lastSegmentDuration)
+                if !self.singleShot {
+                    if self.transportWatch == nil { self.startTransportWatch() }
+                    self.scheduleNextSegment(after: self.lastSegmentDuration)
+                }
             } catch {
                 self.ui {
                     self.status = "推送第\(index)段失败"
@@ -785,6 +859,7 @@ final class StreamEngine: ObservableObject {
     /// 正在播的段，车机看到 URI 在一段还没播完时被换掉，报的就是「播放失败」。
     /// 支持不了排队就老实等它自然播完（transportWatch 会看到 STOPPED），再推下一段。
     private func scheduleNextSegment(after seconds: Double) {
+        guard !singleShot else { return }
         // 调用点可能来自 Task（全局并发执行器）而不是主线程。
         // RunLoop.main.add 必须在主线程做，否则定时器挂不上、换段就永远不发生，
         // 表现是"第一段播完就停住"。
@@ -872,6 +947,7 @@ final class StreamEngine: ObservableObject {
             self.transportWatch?.invalidate()
             let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] timer in
                 guard let self = self, self.running else { timer.invalidate(); return }
+                guard !self.singleShot else { timer.invalidate(); return }
                 Task {
                     guard let state = await self.dlna.transportState() else { return }
                     let idle = CFAbsoluteTimeGetCurrent() - self.segPlayStart

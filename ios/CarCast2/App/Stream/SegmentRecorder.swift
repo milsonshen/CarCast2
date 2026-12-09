@@ -106,6 +106,24 @@ final class SegmentRecorder {
         if let p = w.pps { knownPPS = p }
     }
 
+    /// 直接往段槽里塞一段现成文件（伪装测试用）。
+    ///
+    /// 用途：把 /sample.mp4（车机已确认能播的那份）冒充成本地录制的第 N 段，
+    /// 让车机仍然从 `/segN.mp4` 这个真实段路径去拉。
+    ///
+    /// 这样就只剩一个变量在动：文件字节。所以一次测试就能定死方向——
+    ///   · 冒充段能播   → URL / DIDL / 换段时序都没问题，问题在段文件里
+    ///   · 冒充段也不播 → 车机不认这个 URI 形状，或者换段时序把它打断了
+    /// 在此之前所有猜测都建立在这两者没分开的基础上，等于白猜。
+    func injectSegment(_ n: Int, _ data: Data, seconds: Double) {
+        lock.lock()
+        segments[n] = data
+        durations[n] = seconds
+        // 同名段若先前被自检拦过，一并清掉，免得流水里对不上号
+        rejects.removeValue(forKey: n)
+        lock.unlock()
+    }
+
     /// 清空所有状态（重启推流时调用）
     func reset() {
         lock.lock()

@@ -303,7 +303,15 @@ final class LiveStreamServer {
     private func pump(_ c: Client, _ out: Data, _ offset: Int) {
         let chunkSize = 64 * 1024
         guard offset < out.count else {
-            drop(c.conn)
+            // 不要在这最后一块刚"处理完"就 cancel。
+            //
+            // contentProcessed 的含义是"数据交给了传输层"，不是"对端收下了"。
+            // 立刻 cancel 有可能让内核把尚未被 ACK 的尾部丢掉（甚至发 RST），
+            // 对端看到的是一个短了几十 KB 的文件——盒子结构合法、字节不够，
+            // 播放器的结论就是"文件损坏"。留一点时间让它真的写出去。
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.drop(c.conn)
+            }
             return
         }
         let end = min(offset + chunkSize, out.count)

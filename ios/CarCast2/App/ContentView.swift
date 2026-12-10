@@ -128,6 +128,20 @@ struct ContentView: View {
             Text("点下面的按钮，在系统弹窗里选“CarCast 2”开始录制。录制期间 iPhone 上显示什么，车机就看到什么。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            // 没在录屏时最容易被误解的一点：车机那边还能播东西，
+            // 但播的只能是测试图或者上一段存下来的画面，永远不可能是你现在的屏幕。
+            if !engine.broadcasting {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                    Text("现在没在录屏。车机上看到的东西不可能是你的屏幕——只能是测试图或旧画面。先点下面这个按钮。")
+                        .font(.caption2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(Color(red: 0.95, green: 0.62, blue: 0.28))
+            }
+
             Button {
                 engine.openBroadcastPicker()
             } label: {

@@ -57,6 +57,22 @@ final class StreamEngine: ObservableObject {
     /// 真段编号从 0 开始，一次会话里不会到三位数，所以用它做哨兵是安全的。
     static let fakeSegmentIndex = 900
 
+    /// 单段测试（伪装段 / 测真段）的自动退场计时器。
+    ///
+    /// 这两个按钮会把播放定格在一段上，方便看车机反应。但定格本身是**诊断态**，
+    /// 不是正常状态：留在里面车机就一直播那一小段循环，永远接不上正在录的新画面。
+    /// 所以放完给它一段时间，自动退回正常轮播。
+    private var autoRearmTimer: Timer?
+
+    private func scheduleAutoRearm(after seconds: Double = 12) {
+        autoRearmTimer?.invalidate()
+        autoRearmTimer = Timer.scheduledTimer(withTimeInterval: seconds,
+                                             repeats: false) { [weak self] _ in
+            guard let self, self.running, self.singleShot else { return }
+            self.rearm()
+        }
+    }
+
     private var transportWatch: Timer?
     private var ticker: Timer?
     private var lastFrameAt = CFAbsoluteTimeGetCurrent()
@@ -300,6 +316,7 @@ final class StreamEngine: ObservableObject {
     /// 清掉注入的伪装段、把 singleShot 关掉——否则真段全被丢掉，车机永远
     /// 停在那个测试画面上循环，看起来却像投屏成功了。
     private func rearm() {
+        autoRearmTimer?.invalidate(); autoRearmTimer = nil
         singleShot = false
         segmentTimer?.invalidate(); segmentTimer = nil
         transportWatch?.invalidate(); transportWatch = nil
@@ -340,6 +357,8 @@ final class StreamEngine: ObservableObject {
         running = false
         transportWatch?.invalidate(); transportWatch = nil
         segmentTimer?.invalidate(); segmentTimer = nil
+        autoRearmTimer?.invalidate(); autoRearmTimer = nil
+        singleShot = false
         ticker?.invalidate(); ticker = nil
         frameServer.stop()
         streamServer.stop()
@@ -768,10 +787,16 @@ final class StreamEngine: ObservableObject {
                     这段的字节就是 /sample.mp4（你车上能播的那份），\
                     但走的是 /seg900.mp4 这个真实段路径、真实段标题。
 
+                    注意：播出来的是**测试图**，它永远不可能是你的屏幕——\
+                    这就是那段测试视频本身。
+
                     · 车机能播 → URL/标题/时序都没问题，问题在段文件字节里
                     · 车机仍报播放出错 → 问题在路径/标题/时序，不在文件
+
+                    12 秒后自动退回正常投屏。
                     """
             }
+            scheduleAutoRearm()
         } catch {
             ui { self.status = "伪装段投送失败"; self.detail = "\(error)" }
         }
@@ -825,10 +850,14 @@ final class StreamEngine: ObservableObject {
                 self.detail = """
                     \(MP4SegmentWriter.summarize(data))
 
-                    · 能播 → 链路通了，点「启动」回正常投屏
+                    · 能播 → 段文件没问题，链路通了
                     · 报播放出错 → 问题在段文件字节里，传输层无辜
+
+                    12 秒后自动退回正常投屏；屏幕广播在录的话，\
+                    车机就会接着播到你的实时画面。
                     """
             }
+            scheduleAutoRearm()
         } catch {
             ui { self.status = "真段投送失败"; self.detail = "\(error)" }
         }

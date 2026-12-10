@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.3.5</string>
+	<string>2.3.6</string>
 	<key>CFBundleVersion</key>
-	<string>7</string>
+	<string>8</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -47,7 +47,7 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CarCast 2 需要访问本地网络，用于发现车机的 DLNA 接收端并推送投屏流。</string>
+	<string>CarCast 2 需要访问本地网络，用于发现车机�?DLNA 接收端并推送投屏流�?/string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_ssdp._udp</string>
@@ -61,7 +61,7 @@
 		<true/>
 	</dict>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>CarCast 2 需要通过系统屏幕广播捕获 iPhone 画面，编码后投到车机。</string>
+	<string>CarCast 2 需要通过系统屏幕广播捕获 iPhone 画面，编码后投到车机�?/string>
 	<key>UIStatusBarStyle</key>
 	<string>UIStatusBarStyleLightContent</string>
 </dict>

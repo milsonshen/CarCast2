@@ -53,6 +53,10 @@ final class StreamEngine: ObservableObject {
     /// moov 里的 stts 就整体错位，车机判文件坏。
     static let fps = 30
 
+    /// 伪装段用的段号：大到不可能和真实录制段撞上。
+    /// 真段编号从 0 开始，一次会话里不会到三位数，所以用它做哨兵是安全的。
+    static let fakeSegmentIndex = 900
+
     private var transportWatch: Timer?
     private var ticker: Timer?
     private var lastFrameAt = CFAbsoluteTimeGetCurrent()
@@ -182,7 +186,16 @@ final class StreamEngine: ObservableObject {
     // MARK: - 生命周期
 
     func start() {
-        guard !running else { return }
+        // 已经在跑时不要直接 return。
+        //
+        // 之前这里是 `guard !running else { return }`，而「伪装段」会把 singleShot 置真。
+        // 于是"先点伪装段 → 再点启动"这条路什么都不做：singleShot 卡在真，
+        // 新录出来的真段全被 onSegmentReady 丢掉，车机就一直停在伪装段那个
+        // 测试画面上循环——看起来像"投屏成功但画面不对"。
+        if running {
+            rearm()
+            return
+        }
         running = true
         // 每次启动都回到正常轮播：上一次若是伪装段测试，singleShot 还留着，
         // 不清掉的话新一轮会把所有段都当成"不换段"，表现成一放完就停。
@@ -279,6 +292,48 @@ final class StreamEngine: ObservableObject {
         ui { self.status = "服务已就绪，请开始屏幕广播" }
         discoverAndCast()
         startKeyframeTicker()
+    }
+
+    /// 把投送状态机复位回"正常轮播"，但不动已经起好的服务（8080 / 19999 不重开）。
+    ///
+    /// 从「伪装段」这种一次性排查状态里退出来时走这里。关键动作有两个：
+    /// 清掉注入的伪装段、把 singleShot 关掉——否则真段全被丢掉，车机永远
+    /// 停在那个测试画面上循环，看起来却像投屏成功了。
+    private func rearm() {
+        singleShot = false
+        segmentTimer?.invalidate(); segmentTimer = nil
+        transportWatch?.invalidate(); transportWatch = nil
+        recorder.dropSegment(StreamEngine.fakeSegmentIndex)
+        nextQueued = -1
+        pendingSegment = -1
+        pushedSegment = -1
+        segmentCastBusy = false
+
+        guard let renderer = dlna.renderer else {
+            ui {
+                self.mode = "SEG"
+                self.status = "已在运行，但还没找到车机"
+                self.detail = "点“重新发现”，或在上面的框里手填车机 IP"
+            }
+            return
+        }
+        casted = false
+        currentSegment = -1
+        pendingRenderer = renderer
+        if let latest = recorder.latestIndex {
+            ui {
+                self.mode = "SEG"
+                self.status = "已回到正常轮播"
+                self.detail = "从第 \(latest) 段重新开始投送"
+            }
+            pushSegment(latest)
+        } else {
+            ui {
+                self.mode = "SEG"
+                self.status = "已回到正常轮播，等真段"
+                self.detail = "点「开始屏幕广播」，录满第一段就会自动投送"
+            }
+        }
     }
 
     func stop() {
@@ -692,19 +747,20 @@ final class StreamEngine: ObservableObject {
         nextQueued = -1
         pendingSegment = -1
         // 900 是个不可能和真实段号撞上的编号
-        recorder.injectSegment(900, data, seconds: 6.0)
+        recorder.injectSegment(StreamEngine.fakeSegmentIndex, data, seconds: 6.0)
 
-        let url = "\(segmentBaseURL)900.mp4"
+        let url = "\(segmentBaseURL)\(StreamEngine.fakeSegmentIndex).mp4"
         ui {
             self.mode = "伪装段"
-            self.status = "正在用测试片冒充第 900 段…"
+            self.status = "正在用测试片冒充第 \(StreamEngine.fakeSegmentIndex) 段…"
             self.detail = "\(data.count / 1024)KB，走 \(url)"
         }
         do {
-            try await dlna.startCast(url: url, mime: "video/mp4", title: "iPhone 第900段")
+            try await dlna.startCast(url: url, mime: "video/mp4",
+                                     title: "iPhone 第\(StreamEngine.fakeSegmentIndex)段")
             casted = true
-            currentSegment = 900
-            pushedSegment = 900
+            currentSegment = StreamEngine.fakeSegmentIndex
+            pushedSegment = StreamEngine.fakeSegmentIndex
             segPlayStart = CFAbsoluteTimeGetCurrent()
             ui {
                 self.status = "伪装段已投送，看车机反应"
@@ -718,6 +774,63 @@ final class StreamEngine: ObservableObject {
             }
         } catch {
             ui { self.status = "伪装段投送失败"; self.detail = "\(error)" }
+        }
+    }
+
+    /// 测真段：把**本机真实录制**的最近一段单独推一次，同样固定时序、只推一次。
+    ///
+    /// 和「伪装段」是一对对照。两者走同一个 `/segN.mp4` 路径、同样的 DIDL 标题、
+    /// 都只推一次不换段，唯一差别是文件字节从哪来：
+    ///
+    ///   · 伪装段能播 + 真段也能播 → 整条链路通了，回去正常投屏
+    ///   · 伪装段能播 + 真段播不出 → 问题百分之百在段文件的字节里，与传输无关
+    func playRealSegment() async {
+        guard running else {
+            ui { self.status = "先点“启动”"; self.detail = "服务起来之后才能投送" }
+            return
+        }
+        guard let renderer = pendingRenderer ?? dlna.renderer else {
+            ui { self.status = "还没找到车机"; self.detail = "先点“启动”，等设备列表出现车机" }
+            return
+        }
+        guard let n = recorder.latestIndex, n != StreamEngine.fakeSegmentIndex,
+              let data = recorder.segment(n) else {
+            ui {
+                self.status = "还没有真段"
+                self.detail = "先点「开始屏幕广播」，录满一段（默认 6 秒）再点这个"
+            }
+            return
+        }
+
+        singleShot = true
+        segmentTimer?.invalidate(); segmentTimer = nil
+        transportWatch?.invalidate(); transportWatch = nil
+        nextQueued = -1
+        pendingSegment = -1
+
+        let url = "\(segmentBaseURL)\(n).mp4"
+        ui {
+            self.mode = "真段"
+            self.status = "正在推真段 #\(n)…"
+            self.detail = "\(data.count / 1024)KB  \(MP4SegmentWriter.summarize(data))\n\(url)"
+        }
+        do {
+            try await dlna.startCast(url: url, mime: "video/mp4", title: "iPhone 第\(n)段")
+            casted = true
+            currentSegment = n
+            pushedSegment = n
+            segPlayStart = CFAbsoluteTimeGetCurrent()
+            ui {
+                self.status = "真段 #\(n) 已投送，看车机"
+                self.detail = """
+                    \(MP4SegmentWriter.summarize(data))
+
+                    · 能播 → 链路通了，点「启动」回正常投屏
+                    · 报播放出错 → 问题在段文件字节里，传输层无辜
+                    """
+            }
+        } catch {
+            ui { self.status = "真段投送失败"; self.detail = "\(error)" }
         }
     }
 

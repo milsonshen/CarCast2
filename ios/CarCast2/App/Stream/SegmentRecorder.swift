@@ -124,6 +124,18 @@ final class SegmentRecorder {
         lock.unlock()
     }
 
+    /// 移除某一段。
+    ///
+    /// 伪装段测完必须清掉：它编号大（900），会一直是最新段，
+    /// 于是 latestIndex / nextSegmentIndex 反复把它推回车上，
+    /// 表现就是"投屏能投，但画面一直是测试图"。
+    func dropSegment(_ n: Int) {
+        lock.lock()
+        segments.removeValue(forKey: n)
+        durations.removeValue(forKey: n)
+        lock.unlock()
+    }
+
     /// 清空所有状态（重启推流时调用）
     func reset() {
         lock.lock()

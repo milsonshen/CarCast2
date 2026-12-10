@@ -96,6 +96,14 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .disabled(!engine.running)
 
+                // 和「伪装段」成对：同样路径、同样标题、同样只推一次，
+                // 但字节换成真实录制的那段。两者一比就知道问题在文件还是在传输。
+                Button("测真段") {
+                    Task { await engine.playRealSegment() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(!engine.running)
+
                 Spacer()
             }
         }

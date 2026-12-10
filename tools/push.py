@@ -8,6 +8,7 @@ one commit, so we PUT a README.md through the contents API first.
 import base64
 import json
 import os
+import plistlib
 import sys
 import time
 import urllib.error
@@ -75,12 +76,35 @@ def seed():
     return api(f"/repos/{REPO}/git/ref/heads/{BRANCH}")["object"]["sha"]
 
 
+def check_plists(files):
+    """Refuse to upload a plist that Xcode cannot parse.
+
+    Info.plist edits are frequent and one bad byte sequence in a Chinese
+    description breaks the whole build with a bare `error 2`, twenty minutes
+    after the push. Catch it here instead.
+    """
+    bad = []
+    for rel, data in files.items():
+        if not rel.endswith(".plist"):
+            continue
+        try:
+            plistlib.loads(data)
+        except Exception as e:  # noqa: BLE001 - report whatever the parser says
+            bad.append(f"{rel}: {e}")
+    if bad:
+        print("REFUSING TO PUSH — plist does not parse:")
+        for line in bad:
+            print("  " + line)
+        raise SystemExit(1)
+
+
 def main():
     parent = seed()
     print("remote head:", parent)
 
     files = collect()
     print("files:", len(files))
+    check_plists(files)
 
     entries = []
     for rel, blob in sorted(files.items()):

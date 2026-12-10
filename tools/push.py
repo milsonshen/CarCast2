@@ -28,19 +28,29 @@ SKIP_FILES = {".DS_Store"}
 def api(path, method="GET", payload=None, raw=False):
     url = "https://api.github.com" + path
     data = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=data, method=method)
-    req.add_header("Authorization", "token " + TOKEN)
-    req.add_header("Accept", "application/vnd.github+json")
-    req.add_header("User-Agent", "carcast2-push")
-    if data:
-        req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=90) as r:
-            body = r.read()
-            return body if raw else json.loads(body or b"{}")
-    except urllib.error.HTTPError as e:
-        print("HTTP", e.code, path, e.read().decode()[:400])
-        raise
+    # 大 JSON 的 POST 偶发被中间设备掐掉连接（SSL: UNEXPECTED_EOF）。
+    # 每次请求都可重放，所以退避重试几次，别让一次抖动毁掉整轮发布。
+    last = None
+    for attempt in range(4):
+        req = urllib.request.Request(url, data=data, method=method)
+        req.add_header("Authorization", "token " + TOKEN)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("User-Agent", "carcast2-push")
+        if data:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                body = r.read()
+                return body if raw else json.loads(body or b"{}")
+        except urllib.error.HTTPError as e:
+            print("HTTP", e.code, path, e.read().decode()[:400])
+            raise
+        except (urllib.error.URLError, OSError) as e:
+            last = e
+            wait = 2.0 * (attempt + 1)
+            print(f"retry {attempt + 1}/4 {path}: {e} (sleep {wait:.0f}s)")
+            time.sleep(wait)
+    raise last
 
 
 def collect():

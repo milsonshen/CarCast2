@@ -21,6 +21,13 @@ final class StreamEngine: ObservableObject {
     @Published var mode = "SEG"
     @Published var frames: Int64 = 0
 
+    /// 本地解出来的「最新一段的首帧」，也就是我们要推给车机的那份字节的真实画面。
+    /// 这是唯一能直接看出「推过去的到底是不是手机屏幕」的证据。
+    @Published var latestThumb: UIImage?
+    @Published var thumbNote = "还没有段"
+    /// 缩略图刷新序号：解码是异步的，只让最后一次结果写回 UI，避免旧段覆盖新段
+    private var thumbSeq = 0
+
     private let muxer = TSMuxer(fps: 30)
     private let fmp4 = FMP4Muxer()
     private let segmenter = HLSSegmenter(maxSegments: 8)
@@ -928,6 +935,8 @@ final class StreamEngine: ObservableObject {
     private func onSegmentReady(index: Int, duration: Double) {
         guard running else { return }
         lastSegmentDuration = max(0.5, duration)
+        // 缩略图不受 singleShot 影响：不管推不推，都让人看到最新这一段的真实画面
+        refreshThumb(index)
         // 单段定格期间不接新段：抢着推只会把正在放的那段打断
         guard !singleShot else { return }
         guard pendingRenderer != nil || casted else { return }
@@ -943,6 +952,58 @@ final class StreamEngine: ObservableObject {
         }
         // 段长变了就重排一次，否则节奏会一直按第一段的长度走
         if casted, segmentTimer != nil { scheduleNextSegment(after: lastSegmentDuration) }
+    }
+
+    /// 在后台把第 index 段的首帧解出来，写回 `latestThumb` / `thumbNote`。
+    ///
+    /// 这是排查的核心证据：它解的就是我们推给车机的那份字节。黑屏、花屏、
+    /// 或者根本不是当前屏幕，在这里一眼就能看出，不用再猜车机在想什么。
+    private func refreshThumb(_ index: Int) {
+        guard let data = recorder.segment(index) else { return }
+        thumbSeq += 1
+        let seq = thumbSeq
+        let bytes = data.count
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reading = SegmentInspector.frame(data)
+            DispatchQueue.main.async {
+                guard let self, seq == self.thumbSeq else { return }
+                guard let reading else {
+                    self.latestThumb = nil
+                    self.thumbNote = "#\(index) 解不出首帧 · \(bytes / 1024)KB"
+                    return
+                }
+                self.latestThumb = reading.image
+                let bright = String(format: "%.2f", reading.luma)
+                self.thumbNote = "#\(index) \(reading.pixelWidth)×\(reading.pixelHeight) "
+                    + "亮度 \(bright) · \(bytes / 1024)KB"
+            }
+        }
+    }
+
+    /// 把当前所有关键状态拼成一段可复制的文本，方便发回来。
+    ///
+    /// 车机上发生了什么我看不见，但这几行能还原出「推了什么、多重、什么画面」。
+    func diagnosticText() -> String {
+        var lines: [String] = []
+        lines.append("CarCast 2 诊断")
+        lines.append("时间 \(Date())")
+        lines.append("运行中 \(running) · 屏幕广播 \(broadcasting) · 模式 \(mode)")
+        lines.append("帧总数 \(frames) · 实时 \(String(format: "%.1f", fps))fps · 段时长 "
+                     + "\(String(format: "%.2f", lastSegmentDuration))s")
+        lines.append("车机 \(connectedRenderer.isEmpty ? "未连接" : connectedRenderer)")
+        if let r = pendingRenderer ?? dlna.renderer {
+            lines.append("目标 \(r.friendlyName) @ \(r.controlURL)")
+        }
+        lines.append("分段总数 \(recorder.latestIndex.map { $0 + 1 } ?? 0) · 服务 \(segmentBaseURL)")
+        if let n = recorder.latestIndex, let d = recorder.segment(n) {
+            lines.append("最新段 #\(n) \(d.count) 字节 \(MP4SegmentWriter.summarize(d))")
+        }
+        lines.append("缩略图 \(thumbNote)")
+        if !detail.isEmpty {
+            lines.append("--- 状态详情 ---")
+            lines.append(detail)
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// 把第 index 段推给车机

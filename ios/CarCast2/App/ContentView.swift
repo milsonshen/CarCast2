@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var engine = StreamEngine()
@@ -10,6 +11,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 18) {
                     statusCard
+                    previewCard
                     broadcastCard
                     deviceCard
                     tuningCard
@@ -106,6 +108,56 @@ struct ContentView: View {
 
                 Spacer()
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    // MARK: - 正在推的画面
+
+    /// 这一块是本轮排查的核心：把「我们推给车机的那份文件」在本地解一帧出来。
+    ///
+    /// 车机上显示成什么样，在车里只能靠肉眼描述；但文件里装的是什么，
+    /// 在这里是确定的。两者一对照，问题就只剩一半的可能。
+    private var previewCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("正在推的画面").font(.headline)
+                Spacer()
+                Button {
+                    UIPasteboard.general.string = engine.diagnosticText()
+                } label: {
+                    Label("复制诊断", systemImage: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(white: 0.04))
+                if let thumb = engine.latestThumb {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    Text("等第一段录出来")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(height: 148)
+
+            Text(engine.thumbNote)
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+
+            Text("这就是推给车机那份文件解出来的第一帧。它等于你的屏幕 → 文件没问题；全黑 → 没采到画面。")
+                .font(.caption2)
+                .foregroundStyle(Color(white: 0.45))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)

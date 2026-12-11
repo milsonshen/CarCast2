@@ -86,6 +86,9 @@ final class ScreenEncoder {
         return (max(2, nw), max(2, nh))
     }
 
+    /// 输出帧率上限，屏幕捕获是变帧率的，靠这个压平
+    var targetInterval: Double { 1.0 / Double(fps) }
+
     /// 等比缩放到画布内（不裁切，长边不超画布）
     static func fit(_ w: Int, _ h: Int,
                     into cw: Int = canvasWidth, _ ch: Int = canvasHeight) -> (Int, Int) {

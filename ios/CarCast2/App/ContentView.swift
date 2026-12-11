@@ -154,7 +154,7 @@ struct ContentView: View {
                 .font(.caption2.monospaced())
                 .foregroundStyle(.secondary)
 
-            Text("这就是推给车机那份文件解出来的第一帧。它等于你的屏幕 → 文件没问题；全黑 → 没采到画面。")
+            Text("这是推给车机那份文件里解出来的中间一帧。亮度三个数对应片头/中间/片尾——都接近 0.00 说明根本没采到画面。分辨率那一栏高大于宽，说明画布已经按手机屏幕的比例铺满了。")
                 .font(.caption2)
                 .foregroundStyle(Color(white: 0.45))
                 .fixedSize(horizontal: false, vertical: true)

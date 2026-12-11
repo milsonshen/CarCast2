@@ -31,8 +31,6 @@ import CoreMedia
 /// 代价是每段多一次解 + 一次编（720p30 大约几百毫秒），跑在独立串行队列上，
 /// 不占收帧链。
 enum SegmentMovieBuilder {
-    static let width = ScreenEncoder.canvasWidth
-    static let height = ScreenEncoder.canvasHeight
     static let fps: Int32 = 30
 
     /// 重写一段 MP4。入参是直通封装出来的字节，返回同内容的“测试片同款”文件。
@@ -76,6 +74,12 @@ enum SegmentMovieBuilder {
         }
 
         guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+        // 尺寸必须取自入参轨道本身，不能再用写死的画布常量：
+        // 编码器的画布现在跟着手机屏幕的宽高比走（竖屏就是竖屏），
+        // 这里要是还按 1280×720 解，画面会被拉扁。
+        let size = track.naturalSize
+        let width = max(2, Int(size.width.rounded()) - Int(size.width.rounded()) % 2)
+        let height = max(2, Int(size.height.rounded()) - Int(size.height.rounded()) % 2)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: width,

@@ -52,11 +52,39 @@ final class ScreenEncoder {
     private var contentHeight = 0
 
     /// 车机能稳解的画布尺寸。1280×720 = Level 3.1，几乎所有硬解器都吃。
+    /// 画布尺寸不再写死成 1280×720。
+    ///
+    /// 之前固定横屏画布，竖屏手机（1290×2796）等比塞进去只有 332×720 那么窄一条，
+    /// 左右各有 474px 纯黑。实测推出去的段是 1280×720、亮度 0.06——
+    /// 也就是「画面确实在里面，但被压成了中间 26% 宽的一条，其余全是黑」。
+    /// 车机把它铺满屏幕，看到的自然不像手机画面。
+    ///
+    /// 现在画布直接跟源同宽高比：短边 720，长边不超过 1600，全部铺满，没有黑边。
+    /// 车机会自己按屏幕比例做 letterbox，那是它的事，我们至少交出去的是一整帧画面。
+    static let canvasShortSide = 720
+    static let canvasLongSideMax = 1600
+
+    /// 兼容旧引用（PipeTestMovie / 默认参数用），实际编码尺寸由源决定
     static let canvasWidth = 1280
     static let canvasHeight = 720
 
-    /// 输出帧率上限，屏幕捕获是变帧率的，靠这个压平
-    var targetInterval: Double { 1.0 / Double(fps) }
+    /// 按源宽高比算出铺满的画布尺寸
+    static func canvas(forSource w: Int, _ h: Int) -> (Int, Int) {
+        guard w > 0, h > 0 else { return (canvasWidth, canvasHeight) }
+        let shortSide = Double(Self.canvasShortSide)
+        let longSideCap = Double(Self.canvasLongSideMax)
+        let scale: Double
+        if w >= h {
+            // 横屏源：宽是长边
+            scale = min(shortSide / Double(h), longSideCap / Double(w))
+        } else {
+            scale = min(shortSide / Double(w), longSideCap / Double(h))
+        }
+        var nw = Int((Double(w) * scale).rounded())
+        var nh = Int((Double(h) * scale).rounded())
+        nw -= nw % 2; nh -= nh % 2
+        return (max(2, nw), max(2, nh))
+    }
 
     /// 等比缩放到画布内（不裁切，长边不超画布）
     static func fit(_ w: Int, _ h: Int,
@@ -70,12 +98,16 @@ final class ScreenEncoder {
     }
 
     init(sourceWidth: Int, sourceHeight: Int, fps: Int = 30,
-         canvasWidth: Int = ScreenEncoder.canvasWidth,
-         canvasHeight: Int = ScreenEncoder.canvasHeight) {
+         canvasWidth: Int = 0,
+         canvasHeight: Int = 0) {
         self.sourceWidth = sourceWidth
         self.sourceHeight = sourceHeight
-        self.width = canvasWidth - canvasWidth % 2
-        self.height = canvasHeight - canvasHeight % 2
+        // 0 表示“跟源同宽高比自动算”。显式传了就照传的来（PipeTestMovie 会传满幅）。
+        let canvas: (Int, Int) = (canvasWidth > 0 && canvasHeight > 0)
+            ? (canvasWidth, canvasHeight)
+            : ScreenEncoder.canvas(forSource: sourceWidth, sourceHeight)
+        self.width = canvas.0 - canvas.0 % 2
+        self.height = canvas.1 - canvas.1 % 2
         self.fps = fps
         let fitted = ScreenEncoder.fit(sourceWidth, sourceHeight, into: width, height)
         self.contentWidth = fitted.0

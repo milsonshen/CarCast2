@@ -964,18 +964,18 @@ final class StreamEngine: ObservableObject {
         let seq = thumbSeq
         let bytes = data.count
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let reading = SegmentInspector.frame(data)
+            let probe = SegmentInspector.probe(data)
             DispatchQueue.main.async {
                 guard let self, seq == self.thumbSeq else { return }
-                guard let reading else {
+                guard let probe else {
                     self.latestThumb = nil
-                    self.thumbNote = "#\(index) 解不出首帧 · \(bytes / 1024)KB"
+                    self.thumbNote = "#\(index) 解不出任何一帧 · \(bytes / 1024)KB"
                     return
                 }
-                self.latestThumb = reading.image
-                let bright = String(format: "%.2f", reading.luma)
-                self.thumbNote = "#\(index) \(reading.pixelWidth)×\(reading.pixelHeight) "
-                    + "亮度 \(bright) · \(bytes / 1024)KB"
+                self.latestThumb = probe.image
+                self.thumbNote = "#\(index) \(probe.pixelWidth)×\(probe.pixelHeight) "
+                    + "\(String(format: "%.1f", probe.seconds))s "
+                    + "亮度 \(probe.readings) · \(bytes / 1024)KB"
             }
         }
     }
